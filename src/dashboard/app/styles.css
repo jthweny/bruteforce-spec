@@ -1,0 +1,510 @@
+/* Only the app's own code is scanned for class names: Markdown and JSON fixtures stay out. */
+@import "tailwindcss" source(none);
+@source "./**/*.{ts,tsx}";
+
+/*
+ * Light and dark follow the computer's setting; `data-theme` on <html> pins one for a future switch.
+ * Every colour is a private --t-* value set once per mode and bound into @theme, so components never branch on mode.
+ * One cobalt accent; amber only for waiting on you, red only for failed, green and red only in diffs.
+ * Finished things are ink, not green. Three layers: bg (page), surface (panels), raised (drawer, popovers, answer card).
+ */
+:root {
+  color-scheme: light;
+  --t-bg: #f6f7f9;
+  --t-surface: #ffffff;
+  --t-raised: #ffffff;
+  --t-sunken: #f0f2f5;
+  --t-line: #e4e7ec;
+  --t-line-solid: #e4e7ec;
+  --t-line-strong: #cbd1dc;
+  --t-ink: #161a21;
+  --t-ink-2: #4f5866;
+  --t-ink-3: #7d8696;
+  --t-accent: #3b55e6;
+  --t-accent-hover: #2f45c4;
+  --t-accent-soft: #eef1fd;
+  --t-accent-line: #c9d1fa;
+  --t-on-accent: #ffffff;
+  --t-bar-done: #5a6374;
+  --t-on-bar-done: #ffffff;
+  --t-wait: #a85a00;
+  --t-wait-soft: #fff4e0;
+  --t-bad: #c0283b;
+  --t-bad-soft: #fdecee;
+  --t-on-bad: #ffffff;
+  --t-add-bg: #e7f5ec;
+  --t-add-ink: #1d6b3a;
+  --t-add-mark: #c5e8d0;
+  --t-del-bg: #fdebed;
+  --t-del-ink: #a8232f;
+  --t-del-mark: #f7c9cf;
+  --t-shadow-pop: 0 10px 30px -8px rgb(16 24 40 / 0.18), 0 2px 6px rgb(16 24 40 / 0.06);
+  --t-shadow-lift: 0 1px 2px rgb(16 24 40 / 0.08);
+
+  /* Motion: one family of curves and durations for the whole app. */
+  --dur-press: 140ms;
+  --dur-small: 180ms;
+  --dur-small-exit: 120ms;
+  --dur-panel: 320ms;
+  --dur-panel-exit: 220ms;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --t-bg: #0e1014;
+    --t-surface: #15181e;
+    --t-raised: #1d2129;
+    --t-sunken: #0b0d10;
+    --t-line: rgb(255 255 255 / 0.08);
+    --t-line-solid: #262a33;
+    --t-line-strong: rgb(255 255 255 / 0.14);
+    --t-ink: #eef0f3;
+    --t-ink-2: #a3aab6;
+    --t-ink-3: #7a8290;
+    --t-accent: #7c8cff;
+    --t-accent-hover: #95a2ff;
+    --t-accent-soft: #1c2240;
+    --t-accent-line: #2f3a73;
+    --t-on-accent: #0e1014;
+    --t-bar-done: #4b5262;
+    --t-on-bar-done: #ffffff;
+    --t-wait: #f0a64a;
+    --t-wait-soft: #2a1f10;
+    --t-bad: #ff6b7a;
+    --t-bad-soft: #2c1418;
+    --t-on-bad: #0e1014;
+    --t-add-bg: #12291c;
+    --t-add-ink: #7ee2a1;
+    --t-add-mark: #1c4a2f;
+    --t-del-bg: #2e1519;
+    --t-del-ink: #ff9aa5;
+    --t-del-mark: #5a2229;
+    --t-shadow-pop: inset 0 1px 0 rgb(255 255 255 / 0.04), 0 12px 32px -8px rgb(0 0 0 / 0.6), 0 0 0 1px rgb(0 0 0 / 0.4);
+    --t-shadow-lift: inset 0 1px 0 rgb(255 255 255 / 0.06);
+  }
+}
+
+/* Keep in step with the media block above: styles.test.ts checks the two match. */
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --t-bg: #0e1014;
+  --t-surface: #15181e;
+  --t-raised: #1d2129;
+  --t-sunken: #0b0d10;
+  --t-line: rgb(255 255 255 / 0.08);
+  --t-line-solid: #262a33;
+  --t-line-strong: rgb(255 255 255 / 0.14);
+  --t-ink: #eef0f3;
+  --t-ink-2: #a3aab6;
+  --t-ink-3: #7a8290;
+  --t-accent: #7c8cff;
+  --t-accent-hover: #95a2ff;
+  --t-accent-soft: #1c2240;
+  --t-accent-line: #2f3a73;
+  --t-on-accent: #0e1014;
+  --t-bar-done: #4b5262;
+  --t-on-bar-done: #ffffff;
+  --t-wait: #f0a64a;
+  --t-wait-soft: #2a1f10;
+  --t-bad: #ff6b7a;
+  --t-bad-soft: #2c1418;
+  --t-on-bad: #0e1014;
+  --t-add-bg: #12291c;
+  --t-add-ink: #7ee2a1;
+  --t-add-mark: #1c4a2f;
+  --t-del-bg: #2e1519;
+  --t-del-ink: #ff9aa5;
+  --t-del-mark: #5a2229;
+  --t-shadow-pop: inset 0 1px 0 rgb(255 255 255 / 0.04), 0 12px 32px -8px rgb(0 0 0 / 0.6), 0 0 0 1px rgb(0 0 0 / 0.4);
+  --t-shadow-lift: inset 0 1px 0 rgb(255 255 255 / 0.06);
+}
+
+/* The fonts (Inter Variable, Geist Mono Variable) are bundled and registered by lib/fonts.ts. */
+
+@theme {
+  --color-*: initial;
+  --color-bg: var(--t-bg);
+  --color-surface: var(--t-surface);
+  --color-raised: var(--t-raised);
+  --color-sunken: var(--t-sunken);
+  --color-line: var(--t-line);
+  --color-line-solid: var(--t-line-solid);
+  --color-line-strong: var(--t-line-strong);
+  --color-ink: var(--t-ink);
+  --color-ink-2: var(--t-ink-2);
+  --color-ink-3: var(--t-ink-3);
+  --color-accent: var(--t-accent);
+  --color-accent-hover: var(--t-accent-hover);
+  --color-accent-soft: var(--t-accent-soft);
+  --color-accent-line: var(--t-accent-line);
+  --color-on-accent: var(--t-on-accent);
+  --color-bar-done: var(--t-bar-done);
+  --color-on-bar-done: var(--t-on-bar-done);
+  --color-wait: var(--t-wait);
+  --color-wait-soft: var(--t-wait-soft);
+  --color-bad: var(--t-bad);
+  --color-bad-soft: var(--t-bad-soft);
+  --color-on-bad: var(--t-on-bad);
+  --color-add-bg: var(--t-add-bg);
+  --color-add-ink: var(--t-add-ink);
+  --color-add-mark: var(--t-add-mark);
+  --color-del-bg: var(--t-del-bg);
+  --color-del-ink: var(--t-del-ink);
+  --color-del-mark: var(--t-del-mark);
+  --color-transparent: transparent;
+  --color-current: currentColor;
+
+  --shadow-*: initial;
+  --shadow-pop: var(--t-shadow-pop);
+  --shadow-lift: var(--t-shadow-lift);
+
+  /* Radius grows with the size of the thing; nested corners are concentric (inner = outer - padding). */
+  --radius-chip: 4px;
+  --radius-control: 6px;
+  --radius-panel: 8px;
+  --radius-overlay: 12px;
+
+  --font-*: initial;
+  --font-sans: "Inter Variable", system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --font-mono: "Geist Mono Variable", ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+
+  /* Linear's tight medium titles: page and drawer titles, then block headers. */
+  --font-weight-title: 560;
+  --font-weight-heading: 540;
+  --tracking-title: -0.015em;
+  --tracking-heading: -0.01em;
+
+  --text-*: initial;
+  --text-xs: 0.6875rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.75rem;
+  --text-sm--line-height: 1.125rem;
+  --text-base: 0.8125rem;
+  --text-base--line-height: 1.25rem;
+  --text-md: 0.875rem;
+  --text-md--line-height: 1.375rem;
+  --text-lg: 1rem;
+  --text-lg--line-height: 1.5rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+  /* Quiet refs: ids inside running text scale with the text around them. */
+  --text-ref: 0.9em;
+
+  /* Enter, open and press: strong ease-out. Moving on screen: ease-in-out. The call drawer: iOS-like. */
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
+
+  --animate-live: live-pulse 1.6s ease-out infinite;
+  /* New streamed lines fade in place; the text never moves. */
+  --animate-tail-fade: tail-fade 120ms var(--ease-out) backwards;
+  /* The one-time Home entrance; each element sets --rise-delay, --rise-duration and --rise-distance. */
+  --animate-rise: rise var(--rise-duration, 220ms) var(--ease-out) var(--rise-delay, 0ms) backwards;
+  --animate-fade-in: fade-in var(--rise-duration, 180ms) var(--ease-out) var(--rise-delay, 0ms) backwards;
+  /* StatusMark live -> check: the dot leaves while the check arrives. */
+  --animate-mark-out: mark-out 180ms var(--ease-out) forwards;
+  --animate-mark-in: mark-in 180ms var(--ease-out) backwards;
+
+  @keyframes live-pulse {
+    0% {
+      opacity: 0.6;
+      transform: scale(1);
+    }
+    100% {
+      opacity: 0;
+      transform: scale(2.4);
+    }
+  }
+
+  @keyframes tail-fade {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @keyframes rise {
+    from {
+      opacity: 0;
+      transform: translateY(var(--rise-distance, 6px));
+    }
+  }
+
+  @keyframes fade-in {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @keyframes mark-out {
+    to {
+      opacity: 0;
+      transform: scale(0.5);
+      filter: blur(3px);
+    }
+  }
+
+  @keyframes mark-in {
+    from {
+      opacity: 0;
+      transform: scale(0.25);
+      filter: blur(4px);
+    }
+  }
+}
+
+/* Diff rows: old line number, new line number, the +/- sign, then the text. */
+@utility grid-cols-diff {
+  grid-template-columns: 4ch 4ch 1ch minmax(0, 1fr);
+}
+
+/* Merge Changes: a request gutter in front of the diff columns. */
+@utility grid-cols-diff-gutter {
+  grid-template-columns: 9ch 4ch 4ch 1ch minmax(0, 1fr);
+}
+
+/* Every jump target clears the sticky 64 px RunBar. */
+@utility scroll-target {
+  scroll-margin-top: 72px;
+}
+
+/* Text boxes that grow with their content between a min and max height. */
+@utility field-sizing-content {
+  field-sizing: content;
+}
+
+/*
+ * The running stripe: 45° bands with a 16 px horizontal period. It starts 16 px left of its box and slides
+ * one period right, so the left edge is always covered. It must never sit inside a scaleX() parent.
+ */
+@utility timeline-stripe {
+  position: absolute;
+  inset-block: 0;
+  left: -16px;
+  right: 0;
+  background-image: repeating-linear-gradient(
+    -45deg,
+    color-mix(in oklab, var(--color-on-accent) 24%, transparent) 0 5.657px,
+    transparent 5.657px 11.314px
+  );
+  animation: stripe-slide 750ms linear infinite;
+  transition: opacity var(--dur-small) var(--ease-out);
+  pointer-events: none;
+}
+
+@keyframes stripe-slide {
+  to {
+    transform: translateX(16px);
+  }
+}
+
+/* Home: a short accent segment that crawls under a running run's row. */
+@utility row-crawl-bar {
+  position: absolute;
+  inset-block: 0;
+  left: 0;
+  width: 25%;
+  background-color: var(--color-accent);
+  animation: row-crawl 2.8s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes row-crawl {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(400%);
+  }
+}
+
+/*
+ * One-shot highlights, switched on by useFlash for a fixed time. The wash animates the element's own background,
+ * so its text stays readable; the sweep paints behind the content of an isolated header.
+ */
+@utility flash-wash {
+  animation: wash 1200ms var(--ease-out);
+}
+
+@keyframes wash {
+  from {
+    background-color: var(--color-accent-soft);
+    box-shadow: 0 0 0 3px var(--color-accent-soft);
+  }
+}
+
+@utility flash-sweep {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: -1;
+    background: linear-gradient(90deg, transparent, var(--color-accent-soft), transparent);
+    animation: sweep 600ms var(--ease-in-out) both;
+    pointer-events: none;
+  }
+}
+
+@keyframes sweep {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@layer base {
+  *,
+  ::before,
+  ::after {
+    border-color: var(--color-line);
+  }
+
+  html {
+    background-color: var(--color-bg);
+    color: var(--color-ink);
+    font-family: var(--font-sans);
+    font-size: 100%;
+    font-feature-settings: "cv11";
+    scrollbar-gutter: stable;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    font-size: var(--text-base);
+    line-height: var(--text-base--line-height);
+    font-variant-numeric: tabular-nums;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  p,
+  li {
+    text-wrap: pretty;
+  }
+
+  a[href],
+  button:not(:disabled),
+  summary,
+  select:not(:disabled),
+  label[for],
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  input[type="file"]:not(:disabled),
+  [role="tab"],
+  [role="button"] {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  select:disabled,
+  input:disabled,
+  textarea:disabled {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--color-accent);
+    outline-offset: 1px;
+  }
+
+  ::placeholder {
+    color: var(--color-ink-2);
+    opacity: 1;
+  }
+
+  ::selection {
+    background-color: var(--color-accent-line);
+  }
+
+  summary::-webkit-details-marker {
+    display: none;
+  }
+
+  /* Native popovers are placed by CSS anchor positioning; the UA inset and margin would fight it. */
+  [popover] {
+    inset: auto;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    overflow: visible;
+  }
+
+  @supports not (position-area: block-end) {
+    [popover] {
+      inset: 0;
+      margin: auto;
+    }
+  }
+
+  /*
+   * Popovers scale in from their trigger corner and leave faster. display and overlay must transition
+   * discretely, or the popover drops out of the top layer on the first frame of its exit.
+   */
+  [popover] {
+    transform-origin: var(--popover-origin, top left);
+    opacity: 0;
+    transform: scale(0.97);
+    transition:
+      opacity var(--dur-small-exit) var(--ease-out),
+      transform var(--dur-small-exit) var(--ease-out),
+      display var(--dur-small-exit) allow-discrete,
+      overlay var(--dur-small-exit) allow-discrete;
+  }
+
+  [popover]:popover-open {
+    opacity: 1;
+    transform: none;
+    transition-duration: var(--dur-small);
+  }
+
+  @starting-style {
+    [popover]:popover-open {
+      opacity: 0;
+      transform: scale(0.97);
+    }
+  }
+}
+
+/*
+ * Keyboard-initiated actions never animate: lib/motion.ts sets data-instant on <html> for a moment after
+ * each key press. Timeline bars opt out with data-timeline, so a key press never makes them jump.
+ */
+:root[data-instant] *:not([data-timeline]),
+:root[data-instant] *:not([data-timeline])::before,
+:root[data-instant] *:not([data-timeline])::after {
+  transition-duration: 0s !important;
+}
+
+/* A bar woken from a background tab snaps to its current length instead of sweeping across. */
+[data-snap],
+[data-snap] * {
+  transition-duration: 0s !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+
+  .timeline-stripe,
+  .row-crawl-bar {
+    display: none !important;
+  }
+}

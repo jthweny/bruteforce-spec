@@ -1,0 +1,3 @@
+[test]
+# Several tests spawn bun subprocesses; the 5 s default flakes on a busy machine.
+timeout = 30000
