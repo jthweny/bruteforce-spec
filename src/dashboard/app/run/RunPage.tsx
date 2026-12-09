@@ -7,6 +7,8 @@ import type { MetaState } from "../hooks/useMeta.ts";
 import { useRunEvents } from "../hooks/useRunEvents.ts";
 import { RunModelProvider, useRunModel } from "../hooks/useRunModel.ts";
 import { RUN_TABS, runHref, type RunTab } from "../lib/route.ts";
+import { isResearchRun } from "../lib/runModel.ts";
+import { playNotificationChime } from "../lib/sound.ts";
 import { NotFound } from "../shell/NotFound.tsx";
 import { ErrorBoundary } from "../ui/ErrorBoundary.tsx";
 import { Skeleton } from "../ui/Skeleton.tsx";
@@ -16,6 +18,7 @@ import { FlowTab } from "./flow/FlowTab.tsx";
 import { CallInspector } from "./inspector/CallInspector.tsx";
 import { AnswerCard } from "./steer/AnswerCard.tsx";
 import { FailureLine, StaleLine } from "./steer/FailureLine.tsx";
+import { NeverAgainCard } from "./steer/NeverAgainCard.tsx";
 import { ChampionTab } from "./tabs/ChampionTab.tsx";
 import { FilesTab, openFilesPath } from "./tabs/FilesTab.tsx";
 import { IntentTab } from "./tabs/IntentTab.tsx";
@@ -34,7 +37,8 @@ type LoadedRunProps = Omit<RunPageProps, "meta"> & { detail: RunData["detail"]; 
 const LoadedRun: FC<LoadedRunProps> = ({ id, tab, call, detail, live, problem }) => {
   const files = useMemo(() => new Map(detail.files.map(file => [file.path, file])), [detail.files]);
   const running = detail.summary.status === "running";
-  const data = useMemo<RunData>(() => ({ runId: id, detail, live, files, running }), [id, detail, live, files, running]);
+  const research = isResearchRun(detail);
+  const data = useMemo<RunData>(() => ({ runId: id, detail, live, files, running, research }), [id, detail, live, files, running, research]);
   const activeTab = tab ?? (detail.summary.status === "completed" ? "spec" : "calls");
   return <RunDataContext.Provider value={data}><RunModelProvider><InspectorProvider><FlowNavProvider>
     <RunContent data={data} tab={activeTab} call={call} problem={problem} />
@@ -61,6 +65,11 @@ const RunContent: FC<RunContentProps> = ({ data, tab, call, problem }) => {
     previous.current = { status, done, merges };
     if (status !== old?.status && status !== "running") {
       setAnnouncement(waiting ? "Waiting for your answers" : `Run ${status}`);
+      if (old?.status === "running") {
+        if (waiting) playNotificationChime("pause");
+        else if (status === "completed") playNotificationChime("done");
+        else if (status === "failed") playNotificationChime("failed");
+      }
     } else if (old) {
       const merged = [...merges].find(path => !old.merges.has(path));
       const finished = blocks.findLast(block => done.has(block.key) && !old.done.has(block.key));
@@ -76,6 +85,7 @@ const RunContent: FC<RunContentProps> = ({ data, tab, call, problem }) => {
     <FailureLine />
     <StaleLine />
     <AnswerCard />
+    <NeverAgainCard />
     <p className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</p>
     {!(waiting && tab === "intent") && <section aria-labelledby={`tab-${tab}`} className="pt-3">
       <ErrorBoundary resetKey={tab} onOpenCall={newest && (() => open(newest.id))} onRaw={() => openFilesPath("state.json")}><Panel /></ErrorBoundary>

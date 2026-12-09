@@ -2,6 +2,7 @@ import { startAwakeTimeout } from "../clock.ts";
 import type { ModelBackend, ModelOutput, ModelRequest, ModelStart, ModelStream, Thinking } from "../contracts.ts";
 import { field, jsonObject, lineSplitter, validateTimeout } from "./process.ts";
 import { editAllowedFile, OPENAI_EDIT_TOOLS, readAllowedFile } from "../edit-tools.ts";
+import { executeBuildToolCall, OPENAI_BUILD_TOOLS } from "../build-tools.ts";
 import { listRepoFiles, OPENAI_SCAN_TOOLS, readRepoFile, searchRepoFiles } from "../scan-tools.ts";
 
 export interface OpenAIConfig { baseUrl: string; apiKey?: string; model?: string }
@@ -33,13 +34,14 @@ export function openaiRequest(config: OpenAIConfig, request: ModelRequest): { ur
   const url = `${config.baseUrl}/chat/completions`;
   const edit = request.tools === "edit" && Boolean(request.workDir && request.editFiles?.length);
   const scan = request.tools === "scan" && Boolean(request.workDir);
+  const build = request.tools === "build" && Boolean(request.workDir);
   return {
     url,
     headers: { "content-type": "application/json", ...(config.apiKey ? { authorization: `Bearer ${config.apiKey}` } : {}) },
     body: {
       model, reasoning_effort: EFFORT[request.thinking], stream: true,
       messages: [{ role: "system", content: request.system }, { role: "user", content: request.prompt }],
-      ...(edit ? { tools: OPENAI_EDIT_TOOLS } : scan ? { tools: OPENAI_SCAN_TOOLS } : {}),
+      ...(edit ? { tools: OPENAI_EDIT_TOOLS } : build ? { tools: OPENAI_BUILD_TOOLS } : scan ? { tools: OPENAI_SCAN_TOOLS } : {}),
     },
     command: ["POST", url, `model=${model}`, `reasoning_effort=${EFFORT[request.thinking]}`],
   };
@@ -164,15 +166,35 @@ async function runScanTool(dir: string, call: OpenAIToolCall): Promise<string> {
   }
 }
 
+async function runBuildTool(dir: string, call: OpenAIToolCall, referenceDir: string | undefined): Promise<string> {
+  let parsed: Record<string, unknown>;
+  try {
+    const raw: unknown = JSON.parse(call.arguments || "{}");
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "Error: tool arguments must be a JSON object.";
+    parsed = raw as Record<string, unknown>;
+  } catch (error) {
+    return `Error: invalid JSON arguments: ${(error as Error).message}`;
+  }
+  try {
+    return await executeBuildToolCall(dir, call.name, parsed, referenceDir);
+  } catch (error) {
+    return `Error: ${(error as Error).message}`;
+  }
+}
+
 /** Plain HTTP: web calls run without search; edit calls get a sandboxed read/edit tool loop against `workDir`. */
 export class OpenAIModel implements ModelBackend {
   constructor(private config: OpenAIConfig = openaiConfig()) {}
+  async defaultModel(): Promise<string | undefined> {
+    return this.config.model?.trim() || undefined;
+  }
   async callModel(request: ModelRequest, onStart?: ModelStart, onStream?: ModelStream): Promise<ModelOutput> {
     validateTimeout(request.timeoutMs);
     const call = openaiRequest(this.config, request);
     const edit = request.tools === "edit" && Boolean(request.workDir && request.editFiles?.length);
     const scan = request.tools === "scan" && Boolean(request.workDir);
-    const interactiveTools = edit || scan;
+    const build = request.tools === "build" && Boolean(request.workDir);
+    const interactiveTools = edit || scan || build;
     await onStart?.(call.command, interactiveTools ? request.workDir! : "");
     let timedOut = false;
     const controller = new AbortController();
@@ -190,7 +212,7 @@ export class OpenAIModel implements ModelBackend {
     };
     const messages: Record<string, unknown>[] = [...(call.body.messages as Record<string, unknown>[])];
     try {
-      for (let turn = 0; turn < (interactiveTools ? 24 : 1); turn++) {
+      for (let turn = 0; turn < (build ? 40 : interactiveTools ? 24 : 1); turn++) {
         if (timedOut) return fail("", 124, true);
         let response: Response;
         try {
@@ -247,11 +269,13 @@ export class OpenAIModel implements ModelBackend {
       for (const [i, tc] of toolCalls.entries()) {
         const output = edit
           ? await runEditTool(request.workDir!, request.editFiles!, tc)
-          : await runScanTool(request.workDir!, tc);
+          : build
+            ? await runBuildTool(request.workDir!, tc, request.referenceDir)
+            : await runScanTool(request.workDir!, tc);
         messages.push({ role: "tool", tool_call_id: tc.id || `call_${turn}_${i}`, content: output });
       }
     }
-      return fail(`The ${edit ? "edit" : "scan"} call exceeded the maximum number of tool turns without finishing.`);
+      return fail(`The ${edit ? "edit" : build ? "build" : "scan"} call exceeded the maximum number of tool turns without finishing.`);
     } finally {
       timer.cancel();
     }

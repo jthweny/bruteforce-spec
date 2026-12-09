@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SPEC_USAGE, specCompletions, type ModelSource } from "./completions.ts";
-
+import { formatMemoryCheck, type MemoryCheckArtifact } from "./memory.ts";
 // Inside omp, process.execPath is the compiled omp binary, not bun, so look bun up on PATH.
 // Without bun (an npm install), run the bundled CLI with node.
 const bun = Bun.which("bun") ?? (/^bun(?:\.exe)?$/.test(basename(process.execPath)) ? process.execPath : undefined);
@@ -28,7 +28,7 @@ export interface BackgroundProcess {
 export interface SpecProcessHost {
   start(args: string[], cwd: string): Promise<BackgroundProcess>;
   status(run: string, cwd: string, signal: AbortSignal): Promise<ExecResult>;
-  readIntent(run: string): Promise<string>;
+  readReview(run: string, file: "intent.md" | "proposals.md" | "memory-check.json"): Promise<string>;
 }
 
 /** argv only: quotes and escapes group text, never expand shell expressions. */
@@ -112,7 +112,7 @@ export function createProcessHost(pi: Pick<ExtensionAPI, "exec">): SpecProcessHo
     status(run, cwd, signal) {
       return pi.exec(runtimePath, [cliPath, "status", run, "--json"], { cwd, signal, timeout: 15_000 });
     },
-    readIntent(run) { return readFile(join(run, "intent.md"), "utf8"); },
+    readReview(run, file) { return readFile(join(run, file), "utf8"); },
   };
 }
 
@@ -122,9 +122,11 @@ interface RunStatus {
   round: number;
   calls: number;
   championVersion: number;
-  status: "running" | "awaiting-answers" | "stopped" | "failed" | "completed";
+  status: "running" | "awaiting-answers" | "paused" | "stopped" | "failed" | "completed";
   report?: unknown;
   error?: string;
+  pause?: { provider?: string; model?: string; resetsAt?: string; message?: string };
+  brainstorm?: boolean;
 }
 function parseStatus(text: string): RunStatus {
   const data: unknown = JSON.parse(text.trim());
@@ -132,12 +134,14 @@ function parseStatus(text: string): RunStatus {
   const value = data as Record<string, unknown>;
   if (typeof value.run !== "string" || typeof value.stage !== "string" ||
       !["round", "calls", "championVersion"].every((key) => typeof value[key] === "number") ||
-      !["running", "awaiting-answers", "stopped", "failed", "completed"].includes(String(value.status))) {
+      !["running", "awaiting-answers", "paused", "stopped", "failed", "completed"].includes(String(value.status))) {
     throw new Error("Planner returned an invalid status response.");
   }
   return value as unknown as RunStatus;
 }
 function quoteArg(value: string): string { return `'${value.replaceAll("'", "'\\''")}'`; }
+const START_PLANNING = "Start planning";
+const CHAT_MORE = "Chat more about this";
 function resumeCommand(run: string): string {
   return `${quoteArg(runtimePath)} ${quoteArg(cliPath)} run ${quoteArg(run)}`;
 }
@@ -162,6 +166,7 @@ interface Watch {
   busy: boolean;
   closed: boolean;
   stage?: string;
+  brainstorm?: boolean;
 }
 
 export function registerSpecCommand(pi: CommandAPI, host: SpecProcessHost = createProcessHost(pi)): void {
@@ -191,15 +196,33 @@ export function registerSpecCommand(pi: CommandAPI, host: SpecProcessHost = crea
   }
   async function collectAnswers(watch: Watch) {
     const run = watch.run!;
+    const file = watch.stage === "memory"
+      ? "memory-check.json"
+      : watch.stage === "propose"
+        ? "proposals.md"
+        : "intent.md";
     const resume = `${resumeCommand(run)} --answers ${quoteArg("YOUR ANSWERS")}`;
     if (!watch.ctx.hasUI) {
-      notify(watch, `Bruteforce Spec paused. Read ${join(run, "intent.md")} and answer with:\n${resume}`);
+      notify(watch, `Bruteforce Spec paused. Read ${join(run, file)} and answer with:\n${resume}`);
       close(watch);
       return;
     }
-    const intent = await host.readIntent(run);
+    const rawReview = await host.readReview(run, file);
     if (watch.closed || shutdown) return;
-    notify(watch, `Bruteforce Spec intent and questions:\n\n${intent}`);
+    let review = rawReview;
+    if (file === "memory-check.json") {
+      try {
+        review = formatMemoryCheck(JSON.parse(rawReview) as MemoryCheckArtifact);
+      } catch {
+        review = rawReview;
+      }
+    }
+    const heading = file === "memory-check.json"
+      ? 'Memory preferences conflict with your prompt. Enter IDs to suppress (e.g. M-001), "none" to keep all, or submit empty to suppress listed conflicts:'
+      : file === "proposals.md"
+        ? `Review the spec plan at ${join(run, "spec.md")}. Give one decision per line, e.g. P-01: approve - reason.`
+        : "Bruteforce Spec intent and questions:";
+    notify(watch, `${heading}\n\n${review}`);
     const answer = await watch.ctx.ui.editor("Bruteforce Spec: answers (submit to continue, Escape to leave paused)", "", { signal: watch.abort.signal });
     if (watch.closed || shutdown) return;
     if (answer === undefined) {
@@ -208,9 +231,18 @@ export function registerSpecCommand(pi: CommandAPI, host: SpecProcessHost = crea
       return;
     }
     if (answer.includes("\0")) throw new Error("Answers cannot contain NUL characters; the run is still paused.");
+    const next = watch.brainstorm && file === "intent.md"
+      ? await watch.ctx.ui.select("Bruteforce Spec: what next?", [START_PLANNING, CHAT_MORE], { signal: watch.abort.signal })
+      : START_PLANNING;
+    if (watch.closed || shutdown) return;
+    if (next === undefined) {
+      notify(watch, `Bruteforce Spec left paused at ${run}. Resume with:\n${resume}`);
+      close(watch);
+      return;
+    }
     await watch.process?.dispose();
     watch.process = undefined;
-    const child = await host.start(["run", run, "--answers", answer, "--json"], watch.ctx.cwd);
+    const child = await host.start(["run", run, "--answers", answer, ...(next === CHAT_MORE ? ["--chat-more"] : []), "--json"], watch.ctx.cwd);
     if (watch.closed || shutdown) { await child.dispose(); return; }
     watch.process = child;
     watch.stage = undefined;
@@ -240,6 +272,7 @@ export function registerSpecCommand(pi: CommandAPI, host: SpecProcessHost = crea
       if (watch.closed) return;
       if (result.code !== 0 || result.killed) throw new Error(result.stderr.trim() || "Could not read planner status; the detached run may still be running.");
       const status = parseStatus(result.stdout);
+      watch.brainstorm = status.brainstorm === true;
       if (status.run !== watch.run) throw new Error("Planner status refers to a different run folder.");
       if (status.stage !== watch.stage) {
         watch.stage = status.stage;
@@ -255,6 +288,10 @@ export function registerSpecCommand(pi: CommandAPI, host: SpecProcessHost = crea
       } else if (status.status === "completed") {
         const report = status.report === undefined ? "" : `\n${typeof status.report === "string" ? status.report : JSON.stringify(status.report, null, 2)}`;
         notify(watch, `Bruteforce Spec complete: ${join(watch.run, "spec.md")}${report}`);
+        close(watch);
+      } else if (status.status === "paused") {
+        const detail = [status.pause?.provider, status.pause?.model, status.pause?.resetsAt ? `resets ${status.pause.resetsAt}` : undefined].filter(Boolean).join(" · ");
+        notify(watch, `Bruteforce Spec paused on quota${detail ? ` (${detail})` : ""}: ${watch.run}\nResume with: ${resumeCommand(watch.run)}`, "warning");
         close(watch);
       } else if (status.status === "stopped") {
         notify(watch, `Bruteforce Spec stopped: ${watch.run}\nResume with: ${resumeCommand(watch.run)}`, "warning");

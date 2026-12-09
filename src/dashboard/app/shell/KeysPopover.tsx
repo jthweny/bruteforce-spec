@@ -9,6 +9,7 @@ export const KEYS_POPOVER_ID = "keys-popover";
 const KEY_LIST: readonly { keys: readonly string[]; does: string }[] = [
   { keys: ["/"], does: "Focus the run filter" },
   { keys: ["n"], does: "New spec" },
+
   { keys: ["1", "–", "6"], does: "Switch run tabs" },
   { keys: ["f"], does: "Toggle Follow" },
   { keys: ["?"], does: "Keys" },
@@ -16,8 +17,8 @@ const KEY_LIST: readonly { keys: readonly string[]; does: string }[] = [
   { keys: ["[", "]"], does: "Previous or next call" },
   { keys: ["↑", "↓", "j", "k"], does: "Move in a list" },
   { keys: ["Home", "End"], does: "First or last in a list" },
-  { keys: ["Enter"], does: "Open in a list; next step in New spec" },
-  { keys: ["⌘/Ctrl", "Enter"], does: "Send answers, submit Steer, or skip to Review" },
+  { keys: ["Enter"], does: "Open in a list; add a context file" },
+  { keys: ["⌘/Ctrl", "Enter"], does: "Start the run, send answers, or submit Steer" },
 ];
 
 /** The 24 px "?" button; it opens the one Keys popover the shell renders. */

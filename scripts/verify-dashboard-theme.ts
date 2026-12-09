@@ -81,7 +81,7 @@ try {
       if (message.type() === "error") failures.push(`${look.name}: console error ${message.text()}`);
     });
 
-    const pages = [["home", "#/"], ["new", "#/new"], ...ids.flatMap(id => TABS.map(tab => [`${id}-${tab.slice(1)}`, `#/runs/${id}${tab}`]))];
+    const pages = [["home", "#/"], ["new", "#/new"], ["new-evolve", "#/new?template=evolve-ask"], ...ids.flatMap(id => TABS.map(tab => [`${id}-${tab.slice(1)}`, `#/runs/${id}${tab}`]))];
     for (const [name, hash] of pages) {
       await settle(page, hash!);
       await page.screenshot({ path: join(shots, `${look.name}-${name}.png`) });

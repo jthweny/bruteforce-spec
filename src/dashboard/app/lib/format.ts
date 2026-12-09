@@ -2,38 +2,69 @@ import type { AttemptView, CallView, RunStatusName, StageName } from "./schema.t
 
 export const STAGE_LABELS: Record<StageName, string> = {
   "context-scan": "Context scan",
+  "deep-scan": "Deep scout",
   "un-mutate": "Un-mutate",
+  "memory": "Memory check",
   "intent": "Intent",
+  "propose": "Spec review",
   "blind-seeds": "Blind seeds",
   "first-judge": "First judge",
   "loopback": "Loopback",
+  "web-research": "Web research",
   "angle-check": "Angle check",
   "challenge-rounds": "Challenge rounds",
   "drift-check": "Drift check",
   "compress": "Compress",
   "coverage-check": "Coverage check",
   "fresh-review": "Fresh review",
+  "build": "Build",
+  "verify": "Verify",
   "done": "Done",
   "other": "Other",
 };
 
-/** The six Flow blocks the StageRail lists, in run order. */
+/** Every Flow stage block in pipeline execution order so StageRail and FlowTab stay aligned. `judges` is a block of its own only in a research-only run. */
 export const RAIL_BLOCKS = ["setup", "intent", "seeds", "angles", "rounds", "finish"] as const;
-export type RailBlock = (typeof RAIL_BLOCKS)[number];
+export const ALL_RAIL_BLOCKS = [
+  "setup",
+  "scout",
+  "memory",
+  "intent",
+  "seeds",
+  "loopback",
+  "research",
+  "judges",
+  "angles",
+  "rounds",
+  "finish",
+  "propose",
+  "build",
+  "curate",
+] as const;
+export type RailBlock = (typeof ALL_RAIL_BLOCKS)[number];
 
 export const BLOCK_SHORT: Record<RailBlock, string> = {
   setup: "Setup",
+  scout: "Scout",
+  memory: "Memory",
   intent: "Intent",
   seeds: "Seeds",
+  loopback: "Loopback",
+  research: "Research",
+  judges: "Judges",
   angles: "Angles",
   rounds: "Rounds",
   finish: "Finish",
+  propose: "Approve",
+  build: "Build",
+  curate: "Curate",
 };
 
 export const STATUS_LABELS: Record<RunStatusName, string> = {
   "running": "Running",
   "awaiting-answers": "Waiting for your answers",
   "stopped": "Stopped",
+  "paused": "Paused, provider quota exhausted",
   "failed": "Failed",
   "completed": "Completed",
 };

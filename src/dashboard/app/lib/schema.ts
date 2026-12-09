@@ -5,16 +5,39 @@
  * The assertions at the bottom fail the type check if api.ts ever stops fitting the known lists.
  */
 import { z } from "zod";
+import { AUTO_SELECT_PROFILES, STAGE_CONTROL_KEYS } from "../../../contracts.ts";
 import type {
-  ActionResponse, CallRecord, DashboardMeta, LiveChunk, PathSuggestions, RunStatus, ScanContextResponse, Stage, StartRunResponse,
+  ActionResponse,
+  BackendModelsResponse,
+  BackendPricingResponse,
+  CallRecord,
+  DashboardMeta,
+  HarnessScanProgress,
+  LiveChunk,
+  MemoryPrefs,
+  MemoryStateResponse,
+  ModelPrefsResponse,
+  NeverAgainResponse,
+  PathSuggestions,
+  RunStatus,
+  ScanContextResponse,
+  Stage,
+  StartRunResponse,
+  SiteMappingCredentialUpdateResponse,
+  SiteSignInState,
 } from "../../api.ts";
 
 export const STAGES = [
-  "context-scan", "un-mutate", "intent", "blind-seeds", "first-judge", "loopback", "angle-check", "challenge-rounds", "drift-check", "compress", "coverage-check", "fresh-review", "done",
+  "context-scan", "deep-scan", "un-mutate", "memory", "intent", "blind-seeds", "first-judge", "loopback", "web-research", "angle-check", "challenge-rounds", "drift-check", "compress", "coverage-check", "fresh-review", "propose", "build", "verify", "done",
 ] as const;
-export const RUN_STATUSES = ["running", "awaiting-answers", "stopped", "failed", "completed"] as const;
-export const CALL_KINDS = ["probe", "context-scan", "un-mutate", "intent", "seed", "ranking", "loopback", "critic", "round", "merge", "vote", "sort", "compress", "coverage", "patch", "review"] as const;
+export const RUN_STATUSES = ["running", "awaiting-answers", "stopped", "paused", "failed", "completed"] as const;
+export const CALL_KINDS = [
+  "probe", "context-scan", "scout", "scout-merge", "un-mutate", "memory-search", "memory-check", "memory-scan", "memory-curate", "intent", "brainstorm", "propose-seed", "propose-merge", "spec-items", "taste-judge",
+  "seed", "ranking", "loopback", "web-research", "research-seed", "research-judge", "research-report", "critic", "round", "merge", "vote", "sort", "compress", "quick-spec", "coverage", "patch", "review",
+  "build-plan", "build-slice", "build-fix",
+] as const;
 export const THINKING = ["max", "xhigh", "high", "medium", "low"] as const;
+export const PROPOSAL_VERDICTS = ["approve", "reject", "defer"] as const;
 const FLAG_VALUES = ["model", "models", "number", "duration", "path", "paths", "choice", "choices", "text"] as const;
 const BACKEND_NAMES = ["omp", "claude", "codex", "openai"] as const;
 
@@ -43,6 +66,12 @@ const attemptSchema = z.object({
   thinking: z.string().optional(),
   /** The model spent its whole output limit before it finished; the retry thinks one level lower. */
   outputLimit: z.boolean().optional(),
+  /** Verified web_search + web_fetch requests counted for this attempt, when tools === "web". */
+  backend: z.string().optional(),
+  model: z.string().nullable().optional(),
+  webRequests: z.number().optional(),
+  /** Thinking tokens counted for this attempt, when the model sent thinking to count. */
+  thinkingTokens: z.number().optional(),
 });
 
 const rawCallSchema = z.object({
@@ -83,7 +112,11 @@ const rawSummarySchema = z.object({
   timeLimit: z.string().optional(),
   lastDecision: z.string().optional(),
   error: z.string().optional(),
+  pause: z.object({ reason: z.literal("quota"), provider: z.string(), model: z.string().optional(), callId: z.string(), message: z.string(), resetsAt: z.string().optional(), at: z.string() }).optional(),
   pid: z.number().optional(),
+  needsMemoryReview: z.boolean().optional().catch(undefined),
+  /** The absolute path of research-report.md once a research-only run has written it. */
+  researchReport: z.string().optional(),
 });
 
 export const runSummarySchema = rawSummarySchema.transform(summary => ({
@@ -122,7 +155,167 @@ const followUpSchema = z.object({
   pass: z.number(),
   at: z.string(),
 });
+const proposalItemSchema = z.object({
+  id: z.string(),
+  size: z.enum(["small", "medium", "large"]),
+  kind: z.enum(["addition", "simplification"]),
+  title: z.string(),
+  summary: z.string(),
+  specExcerpt: z.string().optional(),
+  files: z.array(z.string()),
+  impact: z.string(),
+  effort: z.string(),
+  risk: z.string(),
+});
 
+const shadowPredictionSchema = z.object({
+  id: z.string(),
+  verdict: z.enum(PROPOSAL_VERDICTS),
+  reason: z.string(),
+});
+
+const proposalDecisionSchema = z.object({
+  id: z.string(),
+  verdict: z.enum(PROPOSAL_VERDICTS),
+  reason: z.string(),
+  source: z.enum(["user", "auto-judge"]),
+});
+
+export const proposalsArtifactSchema = z.object({
+  proposals: z.array(proposalItemSchema),
+  tasteHistoryCount: z.number().catch(0),
+  shadowPredictions: z.array(shadowPredictionSchema).optional(),
+  calibrationMatch: z.object({ matched: z.number(), total: z.number(), rate: z.number() }).optional(),
+  decisions: z.array(proposalDecisionSchema).optional(),
+  extraNotes: z.string().optional(),
+});
+
+export const memoryCheckArtifactSchema = z.object({
+  mode: z.enum(["confirm", "confirm-always", "auto", "off"]),
+  selectionMode: z.enum(["categories", "search", "all"]),
+  selectedEntryIds: z.array(z.string()),
+  summary: z.string(),
+  contradictions: z.array(z.object({
+    entryId: z.string(),
+    category: z.string(),
+    memoryText: z.string(),
+    promptConflict: z.string(),
+    reason: z.string(),
+  })),
+  suppressedEntryIds: z.array(z.string()).optional(),
+  confirmedBy: z.enum(["user", "auto", "none"]).optional(),
+});
+
+export const memoryPrefsSchema = z.object({
+  reviewMode: z.enum(["manual", "auto"]),
+  contradictPause: z.enum(["only-on-conflict", "always"]),
+  askNeverAgain: z.boolean(),
+  learnFromProposals: z.boolean(),
+});
+
+export const memoryDiffOpSchema = z.discriminatedUnion("op", [
+  z.object({
+    op: z.literal("add"),
+    category: z.string(),
+    categoryLabel: z.string().optional(),
+    afterText: z.string(),
+    reason: z.string(),
+  }),
+  z.object({
+    op: z.literal("update"),
+    entryId: z.string(),
+    category: z.string(),
+    beforeText: z.string(),
+    afterText: z.string(),
+    reason: z.string(),
+  }),
+  z.object({
+    op: z.literal("remove"),
+    entryId: z.string(),
+    category: z.string(),
+    beforeText: z.string(),
+    reason: z.string(),
+  }),
+]);
+
+export const pendingMemoryProposalSchema = z.object({
+  id: z.string(),
+  source: z.enum(["prompt-morph", "never-again", "harness-scan", "proposal-feedback"]),
+  runId: z.string().optional(),
+  runName: z.string().optional(),
+  createdAt: z.string(),
+  summary: z.string(),
+  userFeedback: z.string().optional(),
+  operations: z.array(memoryDiffOpSchema),
+  status: z.enum(["pending", "approved", "dismissed"]),
+  resolvedAt: z.string().optional(),
+});
+
+const HARNESS_AGENTS = ["omp", "claude", "codex", "opencode", "cursor", "gemini", "openclaw"] as const;
+
+export const harnessScanProgressSchema = z.object({
+  scanId: z.string(),
+  phase: z.enum(["idle", "discovering", "scanning", "merging", "done", "failed"]),
+  mode: z.enum(["new", "all"]),
+  harnesses: z.array(z.enum(HARNESS_AGENTS)),
+  filesScanned: z.number(),
+  chunksDone: z.number(),
+  chunksTotal: z.number(),
+  candidatesFound: z.number(),
+  chunks: z.array(z.object({
+    id: z.string(),
+    index: z.number(),
+    harnesses: z.array(z.enum(HARNESS_AGENTS)),
+    charCount: z.number(),
+    status: z.enum(["queued", "running", "done", "failed"]),
+    candidatesFound: z.number().optional(),
+  })),
+  summary: z.string().optional(),
+  error: z.string().optional(),
+  proposal: pendingMemoryProposalSchema.optional(),
+  appliedCount: z.number().optional(),
+  startedAt: z.string(),
+  finishedAt: z.string().optional(),
+});
+
+export const memoryStateSchema = z.object({
+  store: z.object({
+    version: z.literal(1),
+    nextId: z.number(),
+    categories: z.array(z.object({
+      id: z.string(),
+      label: z.string(),
+      description: z.string(),
+      kind: z.enum(["global", "project"]),
+      projectPath: z.string().optional(),
+    })),
+    entries: z.array(z.object({
+      id: z.string(),
+      category: z.string(),
+      text: z.string(),
+      source: z.enum(["seed", "prompt-morph", "never-again", "harness-scan", "proposal-feedback", "manual"]),
+      createdAt: z.string(),
+      updatedAt: z.string(),
+    })),
+    updatedAt: z.string(),
+  }),
+  currentProjectCategoryId: z.string(),
+  prefs: memoryPrefsSchema,
+  pending: z.array(pendingMemoryProposalSchema),
+  harnesses: z.array(z.object({
+    harness: z.enum(HARNESS_AGENTS),
+    available: z.boolean(),
+    totalFiles: z.number(),
+    newFiles: z.number(),
+  })),
+  activeScan: harnessScanProgressSchema.optional(),
+});
+
+export const neverAgainResponseSchema = z.object({
+  ok: z.literal(true),
+  message: z.string(),
+  proposal: pendingMemoryProposalSchema.optional(),
+});
 const stateSchema = z.object({
   quietRounds: z.number(),
   round: z.number().catch(0),
@@ -131,6 +324,38 @@ const stateSchema = z.object({
   lastDecision: z.string().optional(),
   pass: z.number().optional().catch(undefined),
   followUps: z.array(followUpSchema).optional().catch(undefined),
+  proposalSummary: z.object({
+    total: z.number(),
+    approved: z.array(z.string()),
+    rejected: z.array(z.string()),
+    deferred: z.array(z.string()),
+    autoApproved: z.boolean().optional(),
+    shadowMatch: z.object({ matched: z.number(), total: z.number() }).optional(),
+  }).optional().catch(undefined),
+  buildSummary: z.object({
+    slicesTotal: z.number(),
+    mergedCount: z.number(),
+    verified: z.boolean(),
+    appliedToRepo: z.boolean(),
+    commit: z.string().optional(),
+    branch: z.string().optional(),
+    rolledBack: z.boolean().optional(),
+  }).optional().catch(undefined),
+  memorySummary: z.object({
+    selectionMode: z.enum(["categories", "search", "all"]),
+    injectedCount: z.number(),
+    contradictionsFound: z.number(),
+    suppressedCount: z.number(),
+    reviewMode: z.enum(["manual", "auto"]),
+    curatedOpsCount: z.number().optional(),
+    proposalId: z.string().optional(),
+  }).optional().catch(undefined),
+  neverAgain: z.object({
+    asked: z.boolean(),
+    status: z.enum(["pending", "proposed", "approved", "dismissed"]),
+    proposalId: z.string().optional(),
+    feedback: z.string().optional(),
+  }).optional().catch(undefined),
   /** Thinking level per model key, as the run settled it after any step-down. */
   thinking: z.record(z.string(), z.string()).catch({}),
   calls: z.object({ started: z.array(z.string()), finished: z.array(z.string()), failed: z.array(z.string()) }).optional().catch(undefined),
@@ -147,9 +372,23 @@ const stateSchema = z.object({
     angleCritics: z.number().optional().catch(undefined),
     quietRounds: z.number().optional().catch(undefined),
     noAsk: z.boolean().optional().catch(undefined),
+    brainstorm: z.boolean().optional().catch(undefined),
     noHedge: z.boolean().optional().catch(undefined),
+    deepScan: z.boolean().optional().catch(undefined),
+    propose: z.boolean().optional().catch(undefined),
+    learnProposals: z.boolean().optional().catch(undefined),
+    quickSpec: z.boolean().optional().catch(undefined),
+    /** A research-only run: it ends at research-report.md, with no champion, spec or build. Absent on runs made before it existed. */
+    researchOnly: z.boolean().optional().catch(undefined),
+    researchLayers: z.number().optional().catch(undefined),
+    build: z.boolean().optional().catch(undefined),
+    memory: z.boolean().optional().catch(undefined),
+    neverAgain: z.boolean().optional().catch(undefined),
     model: z.string().optional().catch(undefined),
     judgeModel: z.string().optional().catch(undefined),
+    stageThinking: z.record(z.string(), z.string()).optional().catch(undefined),
+    stageParallel: z.record(z.string(), z.number()).optional().catch(undefined),
+    stageModels: z.record(z.string(), z.array(z.string())).optional().catch(undefined),
     reviewModel: z.string().optional().catch(undefined),
     finishModel: z.string().optional().catch(undefined),
     seedModels: z.array(z.string()).optional().catch(undefined),
@@ -180,7 +419,25 @@ export const runDetailSchema = z.object({
   calls: callListSchema,
   files: z.array(fileSchema),
   intent: z.string().optional(),
+  resume: z.object({ values: z.record(z.string(), z.string()), locked: z.record(z.string(), z.string()), upcoming: z.array(z.string()) }).optional(),
+  proposals: proposalsArtifactSchema.optional().catch(undefined),
+  memoryCheck: memoryCheckArtifactSchema.optional().catch(undefined),
 }).transform(detail => ({ ...detail, calls: detail.calls.calls, unreadableCalls: detail.calls.unreadable }));
+
+export const siteMappingSecretsStatusSchema = z.object({
+  browserbase: z.object({ apiKeyConfigured: z.boolean(), projectIdConfigured: z.boolean(), ready: z.boolean() }),
+  brokerVault: z.object({ keyConfigured: z.boolean() }),
+});
+export const siteMappingCredentialUpdateResponseSchema = z.object({
+  ok: z.literal(true),
+  message: z.string(),
+  status: siteMappingSecretsStatusSchema,
+});
+export const siteSignInStateSchema = z.object({
+  ready: z.boolean(),
+  signIns: z.array(z.object({ origin: z.string(), savedAt: z.string() })),
+  pending: z.object({ origin: z.string(), liveViewUrl: z.string() }).optional(),
+});
 
 export const metaSchema = z.object({
   version: z.string(),
@@ -193,9 +450,121 @@ export const metaSchema = z.object({
     choices: z.array(z.string()).readonly().optional(),
     help: z.string(),
     default: z.string().optional(),
+    min: z.number().optional(),
   })),
   backends: z.array(z.object({ name: z.enum(BACKEND_NAMES), available: z.boolean(), defaultModel: z.string().optional() })),
   detectedBackend: z.enum(BACKEND_NAMES).optional(),
+  tasteCount: z.number().catch(0),
+  memoryPrefs: memoryPrefsSchema.catch({
+    reviewMode: "manual",
+    contradictPause: "only-on-conflict",
+    askNeverAgain: true,
+    learnFromProposals: true,
+  }),
+  projectCategoryId: z.string().catch("project"),
+  siteMapping: siteMappingSecretsStatusSchema.catch({
+    browserbase: { apiKeyConfigured: false, projectIdConfigured: false, ready: false },
+    brokerVault: { keyConfigured: false },
+  }),
+});
+export const backendModelsSchema = z.object({
+  backend: z.enum(BACKEND_NAMES),
+  defaultModel: z.string().optional(),
+  runnerNote: z.string(),
+  models: z.array(z.object({
+    id: z.string(),
+    label: z.string(),
+    provider: z.string().optional(),
+    aliases: z.array(z.string()).optional(),
+    detail: z.string().optional(),
+    thinking: z.array(z.enum(THINKING)).optional(),
+    hasPricing: z.boolean().optional(),
+    inputPerMillion: z.number().optional(),
+    outputPerMillion: z.number().optional(),
+  })),
+});
+
+const catalogModelDeltaSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  provider: z.string(),
+  inputPerMillion: z.number().optional(),
+  outputPerMillion: z.number().optional(),
+});
+
+const catalogPriceDeltaSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  provider: z.string(),
+  prevInputPerMillion: z.number(),
+  prevOutputPerMillion: z.number(),
+  inputPerMillion: z.number(),
+  outputPerMillion: z.number(),
+});
+
+const providerConcurrencyStatusSchema = z.object({
+  provider: z.string(),
+  initialConcurrency: z.number(),
+  settledConcurrency: z.number(),
+  halvings: z.number(),
+});
+
+export const catalogDiffSchema = z.object({
+  previousCheckedAt: z.string().optional(),
+  checkedAt: z.string(),
+  durationMs: z.number(),
+  totalProviders: z.number(),
+  totalModels: z.number(),
+  pricedModels: z.number(),
+  unpricedModels: z.number(),
+  addedModels: z.array(catalogModelDeltaSchema),
+  removedModels: z.array(catalogModelDeltaSchema),
+  priceChanges: z.array(catalogPriceDeltaSchema),
+  newlyPricedModels: z.array(catalogModelDeltaSchema),
+  rateLimitedProviders: z.array(providerConcurrencyStatusSchema),
+});
+
+export const backendPricingSchema = z.object({
+  backend: z.enum(BACKEND_NAMES),
+  status: z.enum(["probing", "ready"]),
+  checkedAt: z.string(),
+  probedProviders: z.number(),
+  pricedModelCount: z.number(),
+  models: z.array(z.object({
+    id: z.string(),
+    label: z.string(),
+    provider: z.string(),
+    detail: z.string().optional(),
+    thinking: z.array(z.enum(THINKING)).readonly().optional(),
+    hasPricing: z.boolean(),
+    pricingSource: z.enum(["endpoint", "harness-catalog", "included", "manual", "unpriced-relay"]),
+    inputPerMillion: z.number().optional(),
+    outputPerMillion: z.number().optional(),
+    capabilityScore: z.number(),
+    modelGroup: z.string().optional(),
+    batchListing: z.literal(true).optional(),
+  })),
+  unpricedProviders: z.array(z.object({
+    provider: z.string(),
+    modelCount: z.number(),
+    sampleModels: z.array(z.string()),
+    reason: z.string(),
+  })),
+  overrides: z.record(z.string(), z.object({
+    inputPerMillion: z.number(),
+    outputPerMillion: z.number(),
+  })),
+  recheckDiff: catalogDiffSchema.optional(),
+});
+
+const strategyPicksSchema = z.object({
+  stages: z.partialRecord(z.enum([...STAGE_CONTROL_KEYS, "default"]), z.string()),
+  slots: z.partialRecord(z.enum(STAGE_CONTROL_KEYS), z.array(z.string())),
+});
+
+export const modelPrefsSchema = z.object({
+  exclusions: z.object({ providers: z.array(z.string()), models: z.array(z.string()) }),
+  strategyPicks: z.partialRecord(z.enum(AUTO_SELECT_PROFILES), strategyPicksSchema),
 });
 
 export const liveChunkSchema = z.object({ path: z.string(), offset: z.number(), text: z.string(), reset: z.boolean() });
@@ -219,9 +588,21 @@ export type RunFileView = z.infer<typeof fileSchema>;
 export type MetaView = z.infer<typeof metaSchema>;
 export type SettingFieldView = MetaView["settings"][number];
 export type BackendView = MetaView["backends"][number];
+export type BackendModelsView = z.infer<typeof backendModelsSchema>;
+export type BackendModelItemView = BackendModelsView["models"][number];
+export type BackendPricingView = z.infer<typeof backendPricingSchema>;
+export type PricedModelItemView = BackendPricingView["models"][number];
 export type StageName = RunSummaryView["stage"];
 export type RunStatusName = (typeof RUN_STATUSES)[number];
-
+export type ProposalVerdictName = (typeof PROPOSAL_VERDICTS)[number];
+export type ProposalsView = z.output<typeof proposalsArtifactSchema>;
+export type MemoryCheckView = z.output<typeof memoryCheckArtifactSchema>;
+export type MemoryPrefsView = z.output<typeof memoryPrefsSchema>;
+export type MemoryDiffOpView = z.output<typeof memoryDiffOpSchema>;
+export type PendingMemoryProposalView = z.output<typeof pendingMemoryProposalSchema>;
+export type HarnessScanProgressView = z.output<typeof harnessScanProgressSchema>;
+export type MemoryStateView = z.output<typeof memoryStateSchema>;
+export type ModelPrefsView = z.output<typeof modelPrefsSchema>;
 export const isUnreadableRun = (item: RunListItem): item is UnreadableRun => {
   return "unreadable" in item;
 };
@@ -243,4 +624,13 @@ export type ContractChecks = [
   Assert<Fits<ScanContextResponse, z.infer<typeof scanContextResponseSchema>>>,
   Assert<Fits<StartRunResponse, z.infer<typeof startRunResponseSchema>>>,
   Assert<Fits<ActionResponse, z.infer<typeof actionResponseSchema>>>,
+  Assert<Fits<SiteMappingCredentialUpdateResponse, z.infer<typeof siteMappingCredentialUpdateResponseSchema>>>,
+  Assert<Fits<SiteSignInState, z.infer<typeof siteSignInStateSchema>>>,
+  Assert<Fits<BackendModelsResponse, BackendModelsView>>,
+  Assert<Fits<BackendPricingResponse, BackendPricingView>>,
+  Assert<Fits<MemoryPrefs, MemoryPrefsView>>,
+  Assert<Fits<HarnessScanProgress, HarnessScanProgressView>>,
+  Assert<Fits<MemoryStateResponse, MemoryStateView>>,
+  Assert<Fits<NeverAgainResponse, z.output<typeof neverAgainResponseSchema>>>,
+  Assert<Fits<ModelPrefsResponse, ModelPrefsView>>,
 ];

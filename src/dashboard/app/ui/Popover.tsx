@@ -113,7 +113,7 @@ export const Popover: FC<PopoverProps> = ({ id, trigger, mode = "auto", label, a
         aria-label={label}
         onKeyDown={handleKeyDown}
         style={{ ...PLACEMENT[align], positionAnchor: anchor }}
-        className={cn(panel(), "mt-1 max-w-90 p-3 text-sm text-ink", className)}
+        className={cn(panel(), "mt-1 max-h-[calc(100dvh-1rem)] max-w-90 overflow-y-auto overscroll-contain p-3 text-sm text-ink", className)}
       >
         {children}
       </div>

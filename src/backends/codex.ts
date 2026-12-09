@@ -22,12 +22,12 @@ const toml = (value: string): string => JSON.stringify(value);
  */
 export function codexCommand(executable: string, request: ModelRequest, root: string, cwd: string): string[] {
   return [executable, "exec", "-", "--json", "--ephemeral", "--skip-git-repo-check", "--ignore-user-config", "--ignore-rules",
-    "--sandbox", request.tools === "edit" ? "workspace-write" : "read-only", "--color", "never", "-C", cwd, "-o", join(root, "answer.md"),
+    "--sandbox", (request.tools === "edit" || request.tools === "build") ? "workspace-write" : "read-only", "--color", "never", "-C", cwd, "-o", join(root, "answer.md"),
     "-c", `approval_policy=${toml("never")}`, "-c", `model_reasoning_effort=${toml(request.thinking)}`,
     "-c", "project_doc_max_bytes=0", "-c", "skills.include_instructions=false",
     "-c", `web_search=${toml(request.tools === "web" ? "live" : "disabled")}`,
     "-c", `model_instructions_file=${toml(join(root, "system.md"))}`,
-    ...(request.tools === "scan" ? DISABLED_FEATURES : [...SHELL_FEATURES, ...DISABLED_FEATURES]).flatMap(feature => ["-c", `features.${feature}=false`]),
+    ...((request.tools === "scan" || request.tools === "build") ? DISABLED_FEATURES : [...SHELL_FEATURES, ...DISABLED_FEATURES]).flatMap(feature => ["-c", `features.${feature}=false`]),
     ...(request.model ? ["--model", request.model] : [])];
 }
 
@@ -62,6 +62,24 @@ export function codexErrors(stdout: string): string[] {
   }
   return errors;
 }
+const CODEX_WEB_ITEMS: Record<string, true> = { web_search: true, web_search_call: true, web_fetch: true };
+
+/** Pure: number of distinct web search / fetch items in `codex exec --json` output. */
+export function codexWebRequests(stdout: string): number {
+  const seen = new Set<string>();
+  let unnamed = 0;
+  for (const event of jsonLines(stdout)) {
+    if (typeof event.type !== "string" || !event.type.startsWith("item.")) continue;
+    const item = field(event, "item");
+    const type = field(item, "type");
+    if (typeof type !== "string" || !Object.hasOwn(CODEX_WEB_ITEMS, type)) continue;
+    const id = field(item, "id");
+    if (typeof id === "string" && id) seen.add(id);
+    else if (event.type === "item.completed") unnamed++;
+  }
+  return seen.size + unnamed;
+}
+
 
 export class CodexModel implements ModelBackend {
   constructor(private executable = "codex", private env: NodeJS.ProcessEnv = process.env) {}
@@ -79,7 +97,7 @@ export class CodexModel implements ModelBackend {
   async callModel(request: ModelRequest, onStart?: ModelStart, onStream?: ModelStream): Promise<ModelOutput> {
     validateTimeout(request.timeoutMs);
     return withScratch(async (root, scratchCwd) => {
-      const cwd = (request.tools === "edit" || request.tools === "scan") && request.workDir ? request.workDir : scratchCwd;
+      const cwd = (request.tools === "edit" || request.tools === "scan" || request.tools === "build") && request.workDir ? request.workDir : scratchCwd;
       await writeFile(join(root, "system.md"), request.system, { mode: 0o600 });
       const command = codexCommand(this.executable, request, root, cwd);
       await onStart?.(command, cwd);
@@ -90,7 +108,11 @@ export class CodexModel implements ModelBackend {
       const stderr = [output.stderr.trim(), ...codexErrors(output.text)].filter(Boolean).join("\n");
       // The -o file holds only the final message, without the JSONL progress.
       const answer = join(root, "answer.md");
-      return { ...output, stderr, text: output.exitCode === 0 && await exists(answer) ? await readFile(answer, "utf8") : "" };
+      return {
+        ...output, stderr,
+        text: output.exitCode === 0 && await exists(answer) ? await readFile(answer, "utf8") : "",
+        ...(request.tools === "web" ? { webRequests: codexWebRequests(output.text) } : {}),
+      };
     });
   }
 }

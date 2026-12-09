@@ -6,7 +6,7 @@
 export const RUN_TABS = ["calls", "spec", "champion", "intent", "logs", "files"] as const;
 export type RunTab = (typeof RUN_TABS)[number];
 
-export const RUN_TAB_LABELS: Record<RunTab, string> = {
+const RUN_TAB_LABELS: Record<RunTab, string> = {
   calls: "Flow",
   spec: "Spec",
   champion: "Champion",
@@ -15,9 +15,14 @@ export const RUN_TAB_LABELS: Record<RunTab, string> = {
   files: "Files",
 };
 
+/** A tab's name in the RunBar. On a research-only run the `spec` tab holds research-report.md, so it reads Report. */
+export const runTabLabel = (tab: RunTab, research: boolean): string => {
+  return research && tab === "spec" ? "Report" : RUN_TAB_LABELS[tab];
+};
+
 export type Route =
   | { page: "home" }
-  | { page: "new" }
+  | { page: "new"; template: string | undefined }
   | { page: "run"; id: string; tab: RunTab | undefined; call: string | undefined }
   | { page: "unknown"; hash: string };
 
@@ -36,7 +41,10 @@ export const parseHash = (hash: string): Route => {
     return { page: "home" };
   }
   if (first === "new" && parts.length === 1) {
-    return { page: "new" };
+    const rawMode = query.get("mode");
+    const legacyTemplate = rawMode === "evolve" ? "evolve-ask" : rawMode === "spec" ? "blank-spec" : undefined;
+    const template = query.get("template") ?? legacyTemplate;
+    return { page: "new", template };
   }
   if (first === "runs" && id !== undefined && parts.length <= 3) {
     const call = query.get("call") ?? undefined;
@@ -52,7 +60,7 @@ export const parseHash = (hash: string): Route => {
 
 export const HOME_HREF = "#/";
 export const NEW_HREF = "#/new";
-
+export const templateHref = (id: string): string => `#/new?template=${encodeURIComponent(id)}`;
 export const runHref = (id: string, tab?: RunTab, options?: { call?: string }): string => {
   const query = options?.call ? `?call=${encodeURIComponent(options.call)}` : "";
   return `#/runs/${encodeURIComponent(id)}${tab ? `/${tab}` : ""}${query}`;

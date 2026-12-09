@@ -205,6 +205,8 @@
   /* StatusMark live -> check: the dot leaves while the check arrives. */
   --animate-mark-out: mark-out 180ms var(--ease-out) forwards;
   --animate-mark-in: mark-in 180ms var(--ease-out) backwards;
+  /* Inline choices (the harness list) slide out from the pill that opened them. */
+  --animate-reveal-x: reveal-x var(--dur-small) var(--ease-out) backwards;
 
   @keyframes live-pulse {
     0% {
@@ -249,6 +251,13 @@
       opacity: 0;
       transform: scale(0.25);
       filter: blur(4px);
+    }
+  }
+
+  @keyframes reveal-x {
+    from {
+      opacity: 0;
+      transform: translateX(-6px);
     }
   }
 }

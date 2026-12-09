@@ -10,6 +10,8 @@ export type RunData = {
   files: ReadonlyMap<string, RunFileView>;
   /** Only a running run has live calls; a stopped one may still hold records that say running. */
   running: boolean;
+  /** A research-only run: it ends at research-report.md and has no champion, spec or build. */
+  research: boolean;
 };
 
 export const RunDataContext = createContext<RunData | null>(null);

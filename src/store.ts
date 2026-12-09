@@ -1,12 +1,20 @@
-import { appendFile, link, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, link, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { Thinking } from "./contracts.ts";
 import type { Settings } from "./settings.ts";
 
-export type RunStatus = "created" | "awaiting-answers" | "running" | "stopped" | "failed" | "completed";
-export type Stage = "context-scan" | "un-mutate" | "intent" | "blind-seeds" | "first-judge" | "loopback" | "angle-check" | "challenge-rounds" | "drift-check" | "compress" | "coverage-check" | "fresh-review" | "done";
-
+export type RunStatus = "created" | "awaiting-answers" | "running" | "stopped" | "paused" | "failed" | "completed";
+export type Stage = "context-scan" | "deep-scan" | "un-mutate" | "memory" | "intent" | "blind-seeds" | "first-judge" | "loopback" | "web-research" | "angle-check" | "challenge-rounds" | "drift-check" | "compress" | "coverage-check" | "fresh-review" | "propose" | "build" | "verify" | "done";
 /** One "keep going" request on a run: optional feedback from the user, and the round it was given after. */
+export type RunPause = {
+  reason: "quota";
+  provider: string;
+  model?: string;
+  callId: string;
+  message: string;
+  resetsAt?: string;
+  at: string;
+};
 export interface FollowUp {
   n: number;
   /** The user's words, saved verbatim; absent when the user only asked for more rounds. */
@@ -20,6 +28,7 @@ export interface FollowUp {
   at: string;
 }
 
+
 export interface RunState {
   version: 1;
   id: string;
@@ -31,19 +40,26 @@ export interface RunState {
   sourceDir?: string;
   settings: Settings;
   status: RunStatus;
+  pause?: RunPause;
   stage: Stage;
   round: number;
   quietRounds: number;
   championVersion: number;
+  championSource?: string;
   championChanges: number;
   thinking: Record<string, Thinking>;
   calls: { started: string[]; finished: string[]; failed: string[] };
   parallel: number;
   /** Rate-limit deadline per provider, so a resume does not retry inside that provider's window. */
   cooldowns?: Record<string, number>;
+  /**
+   * Models that still thought too little after being told the shortfall, with the most tokens they reached.
+   * --min-thinking-tokens is no longer held against them in this run, so their calls are not repeated for it.
+   */
+  minThinkingDropped?: Record<string, number>;
   /** Provider cooldown, and failed effect sets that have been superseded by a safe replay. */
   retryOnResume: string[];
-  written: { champion: number; spec: number; answers: boolean; effects: string[] };
+  written: { champion: number; spec: number; answers: boolean; memoryAnswers?: boolean; effects: string[] };
   lastDecision?: string;
   activeMs: number;
   report?: string;
@@ -52,6 +68,44 @@ export interface RunState {
   followUps?: FollowUp[];
   /** Which finishing pass (compress, coverage, review) this run is on; a follow-up after the spec starts the next. Absent means 1. */
   pass?: number;
+  /** Saved spec plan report before proposal review or build, keyed by pass. */
+  specPlan?: { pass: number; report: string };
+  /** Summary of proposal approval & calibration when --propose ran. */
+  proposalSummary?: {
+    total: number;
+    approved: string[];
+    rejected: string[];
+    deferred: string[];
+    autoApproved?: boolean;
+    shadowMatch?: { matched: number; total: number };
+  };
+  /** Summary of worktree implementation & verification when --build ran. */
+  buildSummary?: {
+    slicesTotal: number;
+    mergedCount: number;
+    verified: boolean;
+    appliedToRepo: boolean;
+    commit?: string;
+    branch?: string;
+    rolledBack?: boolean;
+  };
+  /** Summary of owner preference memory injection, contradiction handling, and curation for this run. */
+  memorySummary?: {
+    selectionMode: "categories" | "search" | "all";
+    injectedCount: number;
+    contradictionsFound: number;
+    suppressedCount: number;
+    reviewMode: "manual" | "auto";
+    curatedOpsCount?: number;
+    proposalId?: string;
+  };
+  /** Post-run "Never again" feedback & memory diff review tracking. */
+  neverAgain?: {
+    asked: boolean;
+    status: "pending" | "proposed" | "approved" | "dismissed";
+    proposalId?: string;
+    feedback?: string;
+  };
 }
 
 export const APPEND_ONLY = ["notes.md", "deviations.md", "decisions.md", "rejected.md"] as const;
@@ -75,6 +129,8 @@ function alive(pid: number): boolean {
   try { process.kill(pid, 0); return true; }
   catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
 }
+
+let lockNonce = 0;
 
 export class RunFolder {
   private appendCache = new Map<string, string>();
@@ -165,13 +221,71 @@ export class RunFolder {
   }
 
   async lock(): Promise<void> {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try { await writeFile(this.file("run.lock"), String(process.pid), { flag: "wx" }); return; }
-      catch (error) {
+    const lockPath = this.file("run.lock");
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const temp = `${lockPath}.${process.pid}.${++lockNonce}.tmp`;
+      await writeFile(temp, String(process.pid), { flag: "wx" });
+      let linked = false;
+      try {
+        await link(temp, lockPath);
+        linked = true;
+      } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-        const holder = await this.lockHolder();
-        if (holder !== undefined) throw new RunningError(`This run is already running (process ${holder}).`);
-        await rm(this.file("run.lock"), { force: true });
+      } finally {
+        await rm(temp, { force: true });
+      }
+      if (linked) return;
+
+      // Inspect the existing lock's inode and PID from the same open file descriptor so they match.
+      let before: { dev: number; ino: number };
+      let text: string;
+      try {
+        const handle = await open(lockPath, "r");
+        try {
+          const info = await handle.stat();
+          before = { dev: info.dev, ino: info.ino };
+          text = await handle.readFile("utf8");
+        } finally {
+          await handle.close();
+        }
+      } catch (error) {
+        if (isMissing(error)) continue;
+        throw error;
+      }
+
+      const pid = Number(text);
+      if (Number.isInteger(pid) && pid > 0 && alive(pid)) {
+        throw new RunningError(`This run is already running (process ${pid}).`);
+      }
+
+      // Re-verify the lock inode hasn't changed before moving the stale lock aside to unlink it.
+      let current: { dev: number; ino: number };
+      try {
+        const info = await stat(lockPath);
+        current = { dev: info.dev, ino: info.ino };
+      } catch (error) {
+        if (isMissing(error)) continue;
+        throw error;
+      }
+      if (current.dev !== before.dev || current.ino !== before.ino) continue;
+
+      const stale = `${lockPath}.stale.${process.pid}.${++lockNonce}`;
+      try {
+        await rename(lockPath, stale);
+      } catch (error) {
+        if (isMissing(error)) continue;
+        throw error;
+      }
+      try {
+        const moved = await stat(stale);
+        if (moved.dev !== before.dev || moved.ino !== before.ino) {
+          // Another process replaced run.lock between stat and rename; put its live lock back.
+          await link(stale, lockPath).catch(() => {});
+        }
+      } catch (error) {
+        if (!isMissing(error)) throw error;
+      } finally {
+        await rm(stale, { force: true });
       }
     }
     throw new RunningError("Could not take the run lock.");

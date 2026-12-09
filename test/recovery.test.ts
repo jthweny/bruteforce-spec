@@ -85,4 +85,38 @@ describe("recovery", () => {
     const differs = /## Where this differs from what you asked\s*\n([\s\S]*?)(?=^## )/m.exec(spec)?.[1] ?? "";
     expect(differs).toContain("V-001");
   });
+  test("quota pause preserves a sibling answer before resume replays only the exhausted call", async () => {
+    const settings = await testSettings({ maxRounds: 1 });
+    const { folder } = await createRun(["recover a round after quota"], settings);
+    const sibling = Promise.withResolvers<void>();
+    const first = drive(folder, { backend: new ScriptedModel({
+      "r01-s1": () => ({ exitCode: 1, stderr: "insufficient_quota: usage_limit_reached" }),
+      "r01-s2": async () => { await sibling.promise; return round(); },
+    }), ui: silentUi, retryDelayMs: 0 });
+    await Bun.sleep(20);
+    sibling.resolve();
+    const interrupted = await first;
+    expect(interrupted.status).toBe("paused");
+    expect(interrupted.state.calls.finished).toContain("r01-s2");
+    expect(interrupted.state.pause).toMatchObject({ reason: "quota", callId: "r01-s1" });
+    const resumed = new ScriptedModel({});
+    const recovered = await drive(folder, { backend: resumed, ui: silentUi, retryDelayMs: 0 });
+    expect(recovered.status).toBe("completed");
+    expect(resumed.ids().filter(id => id === "r01-s2")).toHaveLength(0);
+  });
+
+  test("missing provider credentials pause immediately without exhausting retries", async () => {
+    const settings = await testSettings({ maxRounds: 1, finishModel: "anthropic/claude-opus-5-5" });
+    const { folder } = await createRun(["recover after expired subscription"], settings);
+    let attempts = 0;
+    const paused = await drive(folder, { backend: new ScriptedModel({
+      compress: () => {
+        attempts++;
+        return { exitCode: 1, stderr: "error: No API key found for anthropic." };
+      },
+    }), ui: silentUi, retryDelayMs: 0 });
+    expect(paused.status).toBe("paused");
+    expect(attempts).toBe(1);
+    expect(paused.state.pause).toMatchObject({ reason: "quota", provider: "anthropic", model: "anthropic/claude-opus-5-5", callId: "compress" });
+  });
 });

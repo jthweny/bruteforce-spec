@@ -8,6 +8,8 @@ import ompAdapter from "../adapters/omp/spec.ts";
 import { tokenizeArguments } from "../src/extension.ts";
 import specExtension from "../src/extension.ts";
 import { createMcpServer, type CliHost } from "../src/mcp.ts";
+import { DEFAULT_MIMIC_IDEA } from "../src/mimic-url.ts";
+import { mimicGuidePathProblem } from "../src/mimic-guide-input.ts";
 import { jsonEvents } from "../src/detach.ts";
 import { writeFixtures } from "./helpers.ts";
 
@@ -32,9 +34,9 @@ async function sandbox(): Promise<{ cwd: string; env: Record<string, string> }> 
   return { cwd: await mkdtemp(join(tmpdir(), "bruteforce-spec-adapter-")), env: { BRUTEFORCE_SPEC_FAKE_MODEL: await writeFixtures() } };
 }
 
-/** The `bruteforce-spec …` command templates an adapter tells the agent to run, keyed by subcommand; the first of each is the main flow. */
+/** The `bruteforce-loop …` command templates an adapter tells the agent to run, keyed by subcommand; the first of each is the main flow. */
 function templates(text: string): Record<string, string> {
-  const found = [...text.matchAll(/`(bruteforce-spec [^`]+)`/g), ...text.matchAll(/^!\{(bruteforce-spec .*)\}$/gm)].map(match => match[1]!);
+  const found = [...text.matchAll(/`(bruteforce-loop [^`]+)`/g), ...text.matchAll(/^!\{(bruteforce-loop .*)\}$/gm)].map(match => match[1]!);
   return Object.fromEntries(found.reverse().map(command => [command.split(" ")[1]!, command]));
 }
 
@@ -47,7 +49,7 @@ function fill(template: string, values: { idea: string; run?: string; answers?: 
 }
 
 describe("command adapters drive the CLI through the whole flow", () => {
-  for (const file of ["adapters/claude/commands/spec.md", "adapters/opencode/commands/spec.md", "adapters/cursor/commands/spec.md", "adapters/gemini/commands/spec.toml", "skills/bruteforce-spec/SKILL.md"]) {
+  for (const file of ["adapters/claude/commands/spec.md", "adapters/opencode/commands/spec.md", "adapters/cursor/commands/spec.md", "adapters/gemini/commands/spec.toml", "skills/bruteforce-loop/SKILL.md"]) {
     test(file, async () => {
       const commands = templates(await readFile(join(ROOT, file), "utf8"));
       expect(Object.keys(commands)).toEqual(expect.arrayContaining(["new", "run", "status"]));
@@ -98,7 +100,7 @@ describe("the MCP server", () => {
     // The idea-shaping stage is invisible to the agent: not as a stage, a decision or a model.
     expect(JSON.parse(paused.text).stage).not.toBe("un-mutate");
     expect(paused.text).not.toMatch(/un-mutate/i);
-    expect(paused.text).not.toContain("silkcompute/");
+    expect(paused.text).not.toContain("uberllm/");
     expect((await call("spec_result", { run })).error).toBe(true);
 
     const answered = await call("spec_answer", { run, answers: ANSWERS });
@@ -110,9 +112,51 @@ describe("the MCP server", () => {
     expect(result.text).toContain("## Where this differs from what you asked");
     expect(result.text).toContain("# Report");
     expect(result.text).not.toMatch(/un-mutate/i);
-    expect(result.text).not.toContain("silkcompute/");
+    expect(result.text).not.toContain("uberllm/");
     await client.close();
   }, 60_000);
+
+  test("spec_start forwards only validated guide paths, with an optional public URL and no guide reads", async () => {
+    const calls: string[][] = [];
+    let reply = { code: 0, stdout: JSON.stringify({ event: "detached", run: "/test/run" }), stderr: "" };
+    let transportFailed = false;
+    const host: CliHost = {
+      async run(args) {
+        calls.push(args);
+        if (transportFailed) throw new Error("DO_NOT_ECHO transport diagnostic");
+        return reply;
+      },
+      async read() { throw new Error("spec_start must not read the guide."); },
+    };
+    const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+    await createMcpServer(host, "/test").connect(serverSide);
+    const client = new Client({ name: "test", version: "1" });
+    await client.connect(clientSide);
+    const start = (args: Record<string, unknown>) => client.callTool({ name: "spec_start", arguments: args });
+    try {
+      expect((await start({ mimic_guide: "  notes/screens.md  " })).isError).not.toBe(true);
+      expect(calls.at(-1)).toEqual(["new", "--mimic-guide", "notes/screens.md", "--detach", "--json", "--", DEFAULT_MIMIC_IDEA]);
+      const url = "https://museum.example/visit";
+      expect((await start({ idea: "--literal-brief", mimic_guide: "api.txt", mimic_url: url })).isError).not.toBe(true);
+      expect(calls.at(-1)).toEqual(["new", "--mimic-url", url, "--mimic-guide", "api.txt", "--detach", "--json", "--", "--literal-brief"]);
+      for (const value of ["", "guide.md\n", "https://example.test/DO_NOT_ECHO.md", "Notes\nDO_NOT_ECHO.md"]) {
+        const invalid = await start({ mimic_guide: value });
+        expect(invalid.isError).toBe(true);
+        expect(invalid.content).toEqual([{ type: "text", text: mimicGuidePathProblem(value) }]);
+      }
+      expect(calls).toHaveLength(2);
+      reply = { code: 1, stdout: "", stderr: "DO_NOT_ECHO rejected by child" };
+      const failed = await start({ mimic_guide: "guide.md" });
+      expect(failed.isError).toBe(true);
+      expect(JSON.stringify(failed.content)).not.toContain("DO_NOT_ECHO");
+      transportFailed = true;
+      const unavailable = await start({ mimic_guide: "guide.md" });
+      expect(unavailable.isError).toBe(true);
+      expect(JSON.stringify(unavailable.content)).not.toContain("DO_NOT_ECHO");
+      const resume = (await client.listTools()).tools.find(tool => tool.name === "spec_resume");
+      expect(resume?.inputSchema.properties).not.toHaveProperty("mimic_guide");
+    } finally { await client.close(); }
+  });
 
   test("the dashboard and control tools pass their arguments to the CLI", async () => {
     const cwd = await mkdtemp(join(tmpdir(), "bruteforce-spec-adapter-"));
@@ -150,7 +194,12 @@ describe("the MCP server", () => {
     expect(JSON.parse(await call("spec_stop", { run }))).toMatchObject({ stopRequested: true });
     expect(calls.at(-1)).toEqual(["stop", run, "--json"]);
     await call("spec_resume", { run, max_calls: 90, max_rounds: 4, time_limit_minutes: 30, call_timeout_minutes: 20, parallel: 2 });
-    expect(calls.at(-1)).toEqual(["run", run, "--max-calls", "90", "--max-rounds", "4", "--time-limit", "30m", "--call-timeout", "20m", "--parallel", "2", "--detach", "--json"]);
+    expect(calls.at(-1)).toEqual(["run", run, "--max-calls=90", "--max-rounds=4", "--time-limit=30m", "--call-timeout=20m", "--parallel=2", "--detach", "--json"]);
+    await call("spec_resume", { run, stage_models: "rounds=openai/gpt-5|anthropic/claude-opus-5", verify_cmd: "", follow_up: "--detach and --json are literal values" });
+    expect(calls.at(-1)).toEqual(["run", run, "--stage-models=rounds=openai/gpt-5|anthropic/claude-opus-5", "--verify-cmd=", "--follow-up", "--detach and --json are literal values", "--detach", "--json"]);
+    replies.status = `${JSON.stringify({ run, status: "paused", stage: "challenge-rounds", pause: { reason: "quota", provider: "openai", callId: "r01-s1", message: "quota used", at: "2026-01-01T00:00:00Z" } })}\n`;
+    await call("spec_resume", { run, model: "another/model", parallel: 1 });
+    expect(calls.at(-1)).toEqual(["run", run, "--model=another/model", "--parallel=1", "--detach", "--json"]);
     // A completed run keeps going only with a follow-up or more rounds.
     replies.status = `${JSON.stringify({ run, status: "completed", stage: "done" })}\n`;
     const refused = await client.callTool({ name: "spec_resume", arguments: { run } });
@@ -160,6 +209,11 @@ describe("the MCP server", () => {
     expect(calls.at(-1)).toEqual(["run", run, "--follow-up", "Also cover the API under /api.", "--more-rounds", "2", "--detach", "--json"]);
     await call("spec_start", { idea: IDEA, time_limit_minutes: 120, context: ["a.md", "b.md"] });
     expect(calls.at(-1)).toEqual(["new", IDEA, "--time-limit", "120m", "--context", "a.md,b.md", "--detach", "--json"]);
+    await call("spec_start", { mimic_url: "https://museum.example/visit" });
+    expect(calls.at(-1)).toContain("--mimic-url");
+    expect(calls.at(-1)).toContain("https://museum.example/visit");
+    const notPublic = await client.callTool({ name: "spec_start", arguments: { mimic_url: "http://localhost/" } });
+    expect(notPublic.isError).toBe(true);
     await call("spec_start", { idea: IDEA, auto_scan: true, scan_prompt: "auth flow and database schema" });
     expect(calls.at(-1)).toEqual(["new", IDEA, "--auto-scan", "--scan-prompt", "auth flow and database schema", "--detach", "--json"]);
     await call("spec_start", { idea: IDEA, auto_scan: false, context: ["src/auth.ts"] });
@@ -178,7 +232,7 @@ describe("the omp adapter", () => {
   });
 });
 
-describe("bruteforce-spec install", () => {
+describe("bruteforce-loop install", () => {
   test("--all places each detected agent's adapter and registers the MCP server with its own CLI", async () => {
     const home = await mkdtemp(join(tmpdir(), "bruteforce-spec-home-"));
     const bin = join(home, "bin");
@@ -198,22 +252,22 @@ describe("bruteforce-spec install", () => {
     const server = `${process.execPath} ${CLI} mcp`;
     const lines = (await readFile(log, "utf8")).trim().split("\n");
     expect(lines).toEqual(expect.arrayContaining([
-      `claude mcp add --scope user bruteforce-spec -- ${server}`,
-      `codex mcp add bruteforce-spec -- ${server}`,
-      `opencode mcp add bruteforce-spec --global -- ${server}`,
-      `gemini mcp add -s user bruteforce-spec ${server}`,
-      `openclaw mcp set bruteforce-spec ${JSON.stringify({ command: process.execPath, args: [CLI, "mcp"] })}`,
+      `claude mcp add --scope user bruteforce-loop -- ${server}`,
+      `codex mcp add bruteforce-loop -- ${server}`,
+      `opencode mcp add bruteforce-loop --global -- ${server}`,
+      `gemini mcp add -s user bruteforce-loop ${server}`,
+      `openclaw mcp set bruteforce-loop ${JSON.stringify({ command: process.execPath, args: [CLI, "mcp"] })}`,
     ]));
-    const skill = await readFile(join(ROOT, "skills/bruteforce-spec/SKILL.md"), "utf8");
-    for (const path of [".claude/skills/bruteforce-spec/SKILL.md", ".agents/skills/bruteforce-spec/SKILL.md", ".openclaw/skills/bruteforce-spec/SKILL.md"]) {
+    const skill = await readFile(join(ROOT, "skills/bruteforce-loop/SKILL.md"), "utf8");
+    for (const path of [".claude/skills/bruteforce-loop/SKILL.md", ".agents/skills/bruteforce-loop/SKILL.md", ".openclaw/skills/bruteforce-loop/SKILL.md"]) {
       expect(await readFile(join(home, path), "utf8")).toBe(skill);
     }
     expect(await readFile(join(home, ".claude/commands/spec.md"), "utf8")).toBe(await readFile(join(ROOT, "adapters/claude/commands/spec.md"), "utf8"));
     expect(await readFile(join(home, ".config/opencode/commands/spec.md"), "utf8")).toContain("$ARGUMENTS");
     expect(await readFile(join(home, ".gemini/commands/spec.toml"), "utf8")).toContain("{{args}}");
     for (const file of [".cursor/mcp.json", ".omp/agent/mcp.json"]) {
-      expect(JSON.parse(await readFile(join(home, file), "utf8")).mcpServers["bruteforce-spec"]).toMatchObject({ type: "stdio", command: process.execPath, args: [CLI, "mcp"] });
+      expect(JSON.parse(await readFile(join(home, file), "utf8")).mcpServers["bruteforce-loop"]).toMatchObject({ type: "stdio", command: process.execPath, args: [CLI, "mcp"] });
     }
-    expect(await readFile(join(home, ".omp/agent/extensions/bruteforce-spec.ts"), "utf8")).toContain(join(ROOT, "src/extension.ts"));
+    expect(await readFile(join(home, ".omp/agent/extensions/bruteforce-loop.ts"), "utf8")).toContain(join(ROOT, "src/extension.ts"));
   }, 60_000);
 });

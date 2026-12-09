@@ -12,7 +12,7 @@ import { ReadingPanel } from "./ReadingPanel.tsx";
 import { RunDocument } from "./RunDocument.tsx";
 import { createTabRequest } from "./tabRequest.ts";
 
-const PREFERRED = ["spec.md", "champion.md", "intent.md", "idea.md", "idea.original.md"];
+const PREFERRED = ["spec.md", "research-report.md", "champion.md", "intent.md", "idea.md", "idea.original.md"];
 const fileRequest = createTabRequest<string>("files");
 export const openFilesPath = fileRequest.request;
 

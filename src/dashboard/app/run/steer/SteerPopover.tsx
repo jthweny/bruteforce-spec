@@ -8,6 +8,7 @@ import { Disclosure } from "../../ui/Disclosure.tsx";
 import { hidePopover, Popover } from "../../ui/Popover.tsx";
 import { button, help, input, label } from "../../ui/styles.ts";
 
+import { ResumeOptions } from "./ResumeOptions.tsx";
 /** Stopped or failed runs continue; completed runs keep going with more rounds (3 by default). */
 export type SteerVariant = "continue" | "keep-going";
 
@@ -78,6 +79,7 @@ export const SteerPopover: FC<SteerPopoverProps> = ({ variant, form, resume }) =
       )}
     >
       <form onSubmit={submit} onKeyDown={submitOnModEnter} className="space-y-3">
+        <ResumeOptions form={form} />
         <SteerFields form={form} disabled={pending} roundsPlaceholder={variant === "keep-going" ? String(DEFAULT_MORE_ROUNDS) : "none"} />
         <div className="flex flex-wrap items-center gap-2">
           <Button type="submit" intent="primary" disabled={pending || blocked} title="⌘↵" aria-keyshortcuts="Meta+Enter Control+Enter">

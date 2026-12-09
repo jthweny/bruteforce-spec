@@ -10,7 +10,7 @@ function packageRoot(): string {
   let dir = dirname(fileURLToPath(import.meta.url));
   while (!existsSync(join(dir, "package.json")) || !existsSync(join(dir, "skills"))) {
     const parent = dirname(dir);
-    if (parent === dir) throw new Error("Could not find the bruteforce-spec package root.");
+    if (parent === dir) throw new Error("Could not find the bruteforce-loop package root.");
     dir = parent;
   }
   return dir;

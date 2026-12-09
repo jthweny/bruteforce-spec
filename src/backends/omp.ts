@@ -12,7 +12,8 @@ import { execute, exists, field, jsonLines, jsonObject, lineSplitter, validateTi
  * Node, the documented default: PI_CODING_AGENT_DIR, else ~/.omp[/profiles/<p>]/agent.
  */
 export async function ompAgentDir(env: NodeJS.ProcessEnv = process.env): Promise<string> {
-  if (process.versions.bun) {
+  if (env.PI_CODING_AGENT_DIR) return resolve(env.PI_CODING_AGENT_DIR);
+  if (env === process.env && process.versions.bun) {
     // Runtime-selected: omp's resolver only loads under Bun and is absent from the Node bundle.
     const module = "@oh-my-pi/pi-utils/dirs";
     try {
@@ -20,9 +21,8 @@ export async function ompAgentDir(env: NodeJS.ProcessEnv = process.env): Promise
       return dirs.getAgentDir();
     } catch { /* not installed */ }
   }
-  if (env.PI_CODING_AGENT_DIR) return resolve(env.PI_CODING_AGENT_DIR);
   const profile = env.OMP_PROFILE ?? env.PI_PROFILE;
-  return join(homedir(), ".omp", ...(profile ? ["profiles", profile] : []), "agent");
+  return join(env.HOME || homedir(), ".omp", ...(profile ? ["profiles", profile] : []), "agent");
 }
 
 // omp 18.22's --no-tools does not disable custom-tool discovery. A private
@@ -74,6 +74,7 @@ export function ompCommand(executable: string, request: ModelRequest, root: stri
   const tools = request.tools === "web" ? "web_search,web_fetch"
     : request.tools === "edit" ? "read,edit"
     : request.tools === "scan" ? "list_files,search_files,read_file"
+    : request.tools === "build" ? "list_files,search_files,read_file,write_file,edit_file,delete_file"
     : undefined;
   if (tools) command.push("--trusted-extension", WEB_TOOLS_EXTENSION, "--tools", tools);
   else command.push("--no-tools");
@@ -105,16 +106,34 @@ function sanitize(text: string): string {
  * assistant message_end, each text block plus "\n", with narration thinking blocks counted as text.
  * A message that ended in error, abort or at the output token limit has no answer; the reason goes to `error` (stderr).
  */
-export function ompResult(stdout: string): { text: string; error?: string; outputLimit?: boolean } {
-  const message = jsonLines(stdout).findLast(event => event.type === "message_end" && field(event.message, "role") === "assistant")?.message;
-  if (!message) return { text: "", error: "omp printed no final assistant message." };
+const OMP_WEB_TOOLS: Record<string, true> = { web_search: true, web_fetch: true };
+
+export function ompResult(stdout: string): { text: string; error?: string; outputLimit?: boolean; webRequests?: number; thinkingTokens?: number } {
+  const events = jsonLines(stdout);
+  let webRequests = 0;
+  for (const event of events) {
+    if (event.type === "tool_execution_start" && typeof event.toolName === "string" && Object.hasOwn(OMP_WEB_TOOLS, event.toolName)) webRequests++;
+  }
+  if (webRequests === 0) {
+    for (const event of events) {
+      if (event.type !== "message_end" || field(event.message, "role") !== "assistant") continue;
+      const content = field(event.message, "content");
+      for (const block of Array.isArray(content) ? content : []) {
+        const type = field(block, "type"), name = field(block, "name");
+        if ((type === "toolCall" || type === "tool_use") && typeof name === "string" && Object.hasOwn(OMP_WEB_TOOLS, name)) webRequests++;
+      }
+    }
+  }
+  const web = webRequests ? { webRequests } : {};
+  const message = events.findLast(event => event.type === "message_end" && field(event.message, "role") === "assistant")?.message;
+  if (!message) return { text: "", error: "omp printed no final assistant message.", ...web };
   const stop = field(message, "stopReason"), errorMessage = field(message, "errorMessage");
   // "length" is the provider's max_tokens. Long thinking can spend all of it before the answer
   // starts, and an answer cut there is incomplete either way.
-  if (stop === "length") return { text: "", error: "The model reached its output token limit before it finished its answer (stopReason length).", outputLimit: true };
+  if (stop === "length") return { text: "", error: "The model reached its output token limit before it finished its answer (stopReason length).", outputLimit: true, ...web };
   const failed = stop === "error" || stop === "aborted";
   const error = typeof errorMessage === "string" && errorMessage ? sanitize(errorMessage) : failed ? `Request ${String(stop)}` : undefined;
-  if (failed) return { text: "", error };
+  if (failed) return { text: "", error, ...web };
   const content = field(message, "content");
   let text = "";
   for (const block of Array.isArray(content) ? content : []) {
@@ -122,7 +141,13 @@ export function ompResult(stdout: string): { text: string; error?: string; outpu
     const part = type === "text" ? field(block, "text") : type === "thinking" && field(block, "narration") === true ? field(block, "thinking") : undefined;
     if (typeof part === "string") text += `${sanitize(part)}\n`;
   }
-  return error ? { text, error } : { text };
+  // Some providers report how many output tokens were reasoning; one agent turn reports once per assistant message.
+  let thought = 0;
+  for (const event of events) {
+    const reasoning = event.type === "message_end" && field(event.message, "role") === "assistant" ? field(field(event.message, "usage"), "reasoningTokens") : undefined;
+    if (typeof reasoning === "number" && reasoning > 0) thought += reasoning;
+  }
+  return { text, ...(error ? { error } : {}), ...web, ...(thought ? { thinkingTokens: thought } : {}) };
 }
 
 /** omp's agent config.yml as an object, or undefined when there is none. */
@@ -206,34 +231,46 @@ async function isolatedEnvironment(root: string, agentDir: string, sourceAgent: 
 
 export class OmpModel implements ModelBackend {
   /** `sourceAgentDir` is the omp agent folder whose login and model settings each call borrows. */
-  constructor(private executable = process.env.BRUTEFORCE_SPEC_OMP || "omp", private sourceAgentDir?: string) {
+  constructor(
+    private executable = process.env.BRUTEFORCE_SPEC_OMP || "omp",
+    private sourceAgentDir?: string,
+    private baseEnv: NodeJS.ProcessEnv = process.env,
+  ) {
     if (executable.includes("/") && !isAbsolute(executable)) this.executable = resolve(executable);
   }
   async defaultModel(): Promise<string | undefined> {
-    return ompDefaultModel(this.sourceAgentDir ??= await ompAgentDir());
+    return ompDefaultModel(this.sourceAgentDir ??= await ompAgentDir(this.baseEnv));
   }
   async callModel(request: ModelRequest, onStart?: ModelStart, onStream?: ModelStream): Promise<ModelOutput> {
     validateTimeout(request.timeoutMs);
-    const sourceAgent = this.sourceAgentDir ??= await ompAgentDir();
+    const sourceAgent = this.sourceAgentDir ??= await ompAgentDir(this.baseEnv);
     return withScratch(async (root, scratchCwd) => {
-      const cwd = (request.tools === "edit" || request.tools === "scan") && request.workDir ? request.workDir : scratchCwd;
+      const cwd = (request.tools === "edit" || request.tools === "scan" || request.tools === "build") && request.workDir ? request.workDir : scratchCwd;
       const broker = process.env.OMP_AUTH_BROKER_URL ? { url: process.env.OMP_AUTH_BROKER_URL, ...(process.env.OMP_AUTH_BROKER_TOKEN ? { token: process.env.OMP_AUTH_BROKER_TOKEN } : {}) } : undefined;
       const env = await isolatedEnvironment(root, join(root, "home/.omp/agent"), sourceAgent, broker);
       env.BRUTEFORCE_SPEC_WEB_TOOLS = request.tools === "web" ? "1" : "0";
+      env.BRUTEFORCE_SPEC_MIN_WEB_REQUESTS = request.tools === "web" && request.minWebRequests ? String(request.minWebRequests) : "";
       env.BRUTEFORCE_SPEC_EDIT_DIR = request.tools === "edit" && request.workDir ? request.workDir : "";
       env.BRUTEFORCE_SPEC_EDIT_FILES = request.tools === "edit" && request.editFiles?.length ? JSON.stringify(request.editFiles) : "";
       env.BRUTEFORCE_SPEC_SCAN_DIR = request.tools === "scan" && request.workDir ? request.workDir : "";
+      env.BRUTEFORCE_SPEC_BUILD_DIR = request.tools === "build" && request.workDir ? request.workDir : "";
+      env.BRUTEFORCE_SPEC_REFERENCE_DIR = request.tools === "build" && request.referenceDir ? request.referenceDir : "";
       const command = ompCommand(this.executable, request, root);
       await Promise.all([writeFile(join(root, "system.md"), request.system, { mode: 0o600 }), writeFile(join(root, "isolation.yml"), JSON.stringify(isolationSettings, null, 2), { mode: 0o600 })]);
       await onStart?.([...command], cwd);
       const stream = onStream && ompStream(onStream);
       const output = await execute(command, cwd, env, request, stream?.push);
       stream?.end();
+      // Partial NDJSON is no answer.
+      if (output.timedOut) return { ...output, text: "" };
       const result = ompResult(output.text);
       return {
         ...output,
         text: result.text,
+        exitCode: result.error ? (output.exitCode || 1) : output.exitCode,
         stderr: result.error ? `${output.stderr}\n${result.error}`.trim() : output.stderr,
+        ...(request.tools === "web" ? { webRequests: result.webRequests ?? 0 } : {}),
+        ...(result.thinkingTokens ? { thinkingTokens: result.thinkingTokens } : {}),
         ...(result.outputLimit ? { outputLimit: true } : {}),
         ...(output.sleepInterrupted && (!result.text.trim() || result.error || output.exitCode !== 0 || output.timedOut) ? { sleepInterrupted: true } : {}),
       };

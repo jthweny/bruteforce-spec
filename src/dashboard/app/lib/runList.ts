@@ -5,6 +5,7 @@ import { isUnreadableRun, type RunListItem, type RunSummaryView } from "./schema
 const RANK: Record<RunSummaryView["status"], number> = {
   "awaiting-answers": 0,
   "running": 1,
+  "paused": 0,
   "stopped": 2,
   "failed": 2,
   "completed": 2,
@@ -47,4 +48,34 @@ export const isWaiting = (item: RunListItem): boolean => {
 
 export const waitingCount = (runs: readonly RunListItem[] | undefined): number => {
   return runs?.filter(isWaiting).length ?? 0;
+};
+
+/** A finished run's research report, as Use research offers it to the next run. */
+export type ResearchSource = {
+  runId: string;
+  name: string;
+  createdAt: string;
+  /** The absolute path of research-report.md, exactly as it goes into the next run's context files. */
+  path: string;
+};
+
+/** A run with work still in flight may yet rewrite its report, so only these offer theirs. */
+const FINISHED: Record<RunSummaryView["status"], boolean> = {
+  "running": false,
+  "awaiting-answers": false,
+  "paused": false,
+  "stopped": true,
+  "failed": true,
+  "completed": true,
+};
+
+/** The research reports of finished runs, newest first. */
+export const researchSources = (runs: readonly RunListItem[] | undefined): ResearchSource[] => {
+  const newestFirst = [...(runs ?? [])].sort((a, b) => createdAtOf(b) - createdAtOf(a));
+  return newestFirst.flatMap(run => {
+    if (isUnreadableRun(run) || run.researchReport === undefined || !FINISHED[run.status]) {
+      return [];
+    }
+    return [{ runId: run.id, name: run.shortName, createdAt: run.createdAt, path: run.researchReport }];
+  });
 };

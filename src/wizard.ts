@@ -10,7 +10,8 @@ import { ensureDashboard } from "./dashboard/launch.ts";
 import { startDetached } from "./detach.ts";
 import { execute, pinModel, type CliUi } from "./execute.ts";
 import { SETTING_FLAGS, type SettingFlag } from "./flags.ts";
-import { createRun, DEFAULT_MORE_ROUNDS, recordAnswers, recordFollowUp, type DriveOptions, type Outcome } from "./run.ts";
+import { formatMemoryCheck, type MemoryCheckArtifact } from "./memory.ts";
+import { createRun, DEFAULT_MORE_ROUNDS, recordAnswers, recordFollowUp, scrubReport, scrubText, type DriveOptions, type Outcome } from "./run.ts";
 import { listRuns } from "./runs.ts";
 import { MAX_ROUND_WIDTH, roundWidth } from "./round-width.ts";
 import { BACKENDS, loadSettings, normalizeOptions, resumeSettings, validateSettings, type BackendName, type Settings } from "./settings.ts";
@@ -33,6 +34,8 @@ export interface WizardAnswers {
   model?: string;
   /** Pause after the intent step for answers. */
   ask: boolean;
+  /** With `ask`: the pause is a brainstorm in batches (--brainstorm) instead of one set of questions. */
+  brainstorm?: boolean;
   /** Further settings by flag name: strings for value flags, true for on/off flags. */
   settings: Record<string, string | true>;
 }
@@ -48,6 +51,7 @@ export function wizardOptions(answers: WizardAnswers): Record<string, unknown> {
   if (answers.autoScan) options["auto-scan"] = true;
   if (answers.scanPrompt?.trim()) options["scan-prompt"] = answers.scanPrompt.trim();
   if (!answers.ask) options["no-ask"] = true;
+  else if (answers.brainstorm) options.brainstorm = true;
   for (const [name, value] of Object.entries(answers.settings)) options[name] = value;
   return options;
 }
@@ -150,8 +154,10 @@ async function maybeContinue(out: string): Promise<number | undefined> {
   let prepare: DriveOptions["prepare"];
   if (run.status === "awaiting-answers") {
     const answers = await askAnswers(folder);
+    const chatMore = await askChatMore(folder);
     if (answers !== undefined) resumeArgs.push("--answers", answers);
-    prepare = async state => { await recordAnswers(folder, state, answers); };
+    if (chatMore) resumeArgs.push("--chat-more");
+    prepare = async state => { await recordAnswers(folder, state, answers, { chatMore }); };
   } else {
     const completed = run.status === "completed";
     const followUp = await askFollowUp(completed);
@@ -223,9 +229,37 @@ async function askMinutes(placeholder: string): Promise<number | undefined> {
 
 /** Shows intent.md and asks for answers. Undefined means go on with none. */
 async function askAnswers(folder: RunFolder): Promise<string | undefined> {
+  const state = await folder.loadState();
+  if (state.stage === "memory") {
+    const rawCheck = await folder.readOptional("memory-check.json");
+    if (rawCheck !== undefined) {
+      const artifact = JSON.parse(rawCheck) as MemoryCheckArtifact;
+      note(formatMemoryCheck(artifact), `Memory check (${display(folder.file("memory-check.json"))})`);
+      const answers = await ask(multiline({ message: 'Memory IDs to suppress (e.g. M-001,M-002; "none" keeps all; empty suppresses listed conflicts)' }));
+      return answers?.trim() ? answers : "";
+    }
+  }
+  const items = await folder.readOptional("proposals.md");
+  if (items !== undefined) {
+    note(items, `Review the spec plan at ${display(folder.file("spec.md"))}`);
+    return await ask(multiline({ message: "One decision per line, e.g. P-01: approve - reason. Empty defers every item." })) ?? "";
+  }
   note(await folder.read("intent.md"), `What I understood (${display(folder.file("intent.md"))})`);
   const answers = await ask(multiline({ message: "Answer the questions or correct anything above (empty: continue without answers)" }));
   return answers?.trim() ? answers : undefined;
+}
+
+/** A brainstorm run paused at its questions: start planning, or chat more and get the next batch. */
+async function askChatMore(folder: RunFolder): Promise<boolean> {
+  const state = await folder.loadState();
+  if (!state.settings.brainstorm || state.settings.noAsk || state.settings.propose || state.stage !== "intent") return false;
+  return await ask(select<boolean>({
+    message: "What next?",
+    options: [
+      { value: false, label: "Start planning", hint: "questions you skipped keep the model's assumption" },
+      { value: true, label: "Chat more about this", hint: "the model reads your answers and asks its next batch" },
+    ],
+  }));
 }
 
 async function askNewRun(base: Settings): Promise<WizardAnswers> {
@@ -238,12 +272,21 @@ async function askNewRun(base: Settings): Promise<WizardAnswers> {
   const width = await askWidth(minutes);
   const backend = await askBackend(base);
   const model = await askModel(backend, base);
-  const pause = await ask(confirm({ message: "Pause after the intent step so you can answer questions?", initialValue: !base.noAsk }));
+  const pause = await ask(select<"brainstorm" | "questions" | "none">({
+    message: "After the intent step",
+    initialValue: base.noAsk ? "none" : base.brainstorm ? "brainstorm" : "questions",
+    options: [
+      { value: "brainstorm", label: "Brainstorm first", hint: "talk it through in batches; start planning whenever you're ready" },
+      { value: "questions", label: "Ask up to five questions once" },
+      { value: "none", label: "Don't pause", hint: "go straight to planning" },
+    ],
+  }));
   const answers: WizardAnswers = {
     idea,
     context: contextChoice.context,
     backend,
-    ask: pause,
+    ask: pause !== "none",
+    ...(pause === "brainstorm" ? { brainstorm: true } : {}),
     settings: {},
     ...(contextChoice.autoScan ? { autoScan: true } : {}),
     ...(contextChoice.scanPrompt ? { scanPrompt: contextChoice.scanPrompt } : {}),
@@ -385,13 +428,17 @@ async function askModel(backend: BackendName, base: Settings): Promise<string | 
 }
 
 /** Settings the main steps already asked; the rest are walked under "Change more settings?". */
-const ASKED: Record<string, true> = { backend: true, model: true, "time-limit": true, "seeds-per-round": true, context: true, "auto-scan": true, "scan-prompt": true, "no-ask": true };
+const ASKED: Record<string, true> = { backend: true, model: true, "time-limit": true, "seeds-per-round": true, context: true, "auto-scan": true, "scan-prompt": true, "no-ask": true, brainstorm: true };
 
 const camel = (name: string) => name.replace(/-([a-z])/g, (_, c: string) => c.toUpperCase());
 
 function currentValue(flag: SettingFlag, settings: Settings): string {
   const value = (settings as unknown as Record<string, unknown>)[camel(flag.name)];
-  return Array.isArray(value) ? value.join(",") : value === undefined ? "" : String(value);
+  if (Array.isArray(value)) return value.join(",");
+  if (value && typeof value === "object") {
+    return Object.entries(value).map(([k, v]) => `${k}=${Array.isArray(v) ? v.join("|") : String(v)}`).join(",");
+  }
+  return value === undefined ? "" : String(value);
 }
 
 /** Walks the remaining setting flags, prefilled from bruteforce-spec.json and defaults, and keeps only changed values. */
@@ -433,7 +480,7 @@ function summary(answers: WizardAnswers, settings: Settings): string {
     `Context: ${answers.context.length ? answers.context.join(", ") : answers.autoScan ? (answers.scanPrompt ? `auto-scan (${answers.scanPrompt})` : "auto-scan on start") : "none"}${answers.context.length && answers.autoScan ? " + auto-scan on start" : ""}`,
     `Time limit: ${settings.timeLimit ?? "none"}`,
     `Backend: ${settings.backend ?? "auto"}, model: ${settings.model ?? "the backend's default"}`,
-    `Pause for answers: ${settings.noAsk ? "no" : "yes"}`,
+    `Pause for answers: ${settings.noAsk ? "no" : settings.brainstorm ? "yes, brainstorm in batches" : "yes"}`,
     `Requests per round: ${settings.seedsPerRound}, then a merge; calls at once: ${settings.parallel}; max calls: ${settings.maxCalls}`,
     `Run folders go in: ${display(settings.out)}`,
   ].join("\n");
@@ -459,16 +506,19 @@ async function runHere(folder: RunFolder, prepare?: DriveOptions["prepare"]): Pr
   let outcome: Outcome = await execute(folder, clackUi, prepare);
   while (outcome.status === "awaiting-answers") {
     let answers: string | undefined;
-    try { answers = await askAnswers(folder); }
-    catch (error) {
+    let chatMore = false;
+    try {
+      answers = await askAnswers(folder);
+      chatMore = await askChatMore(folder);
+    } catch (error) {
       if (!(error instanceof Cancelled)) throw error;
       cancel(`Paused. Continue with: bruteforce-spec run ${run} --answers "your answers"`);
       return 130;
     }
-    outcome = await execute(folder, clackUi, async state => { await recordAnswers(folder, state, answers); });
+    outcome = await execute(folder, clackUi, async state => { await recordAnswers(folder, state, answers, { chatMore }); });
   }
   if (outcome.status === "completed") {
-    note(outcome.state.report ?? "", "Report");
+    note(outcome.state.report ? scrubReport(outcome.state.report) : "", "Report");
     outro(`The spec is in ${folder.file("spec.md")}`);
     return 0;
   }
@@ -476,7 +526,11 @@ async function runHere(folder: RunFolder, prepare?: DriveOptions["prepare"]): Pr
     outro(`Stopped. Continue with: bruteforce-spec run ${run}`);
     return 0;
   }
-  log.error(`The run failed: ${outcome.state.error}`);
+  if (outcome.status === "paused") {
+    outro(`Paused: provider quota exhausted. Continue after restoring quota or picking another model: bruteforce-spec run ${run}`);
+    return 0;
+  }
+  log.error(`The run failed: ${outcome.state.error ? scrubText(outcome.state.error) : outcome.state.error}`);
   outro(`Fix the cause, then continue with: bruteforce-spec run ${run}`);
   return 1;
 }

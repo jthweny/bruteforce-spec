@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FORMAT_RETRY } from "../src/caller.ts";
 import type { ModelBackend } from "../src/contracts.ts";
+import { finish, type CliUi } from "../src/execute.ts";
 import { addBlockers, UNMUTATE_MODEL } from "../src/pipeline.ts";
 import { PERSONALITIES, PERSONALITY_ORDER } from "../src/prompts.ts";
-import { createRun, drive } from "../src/run.ts";
+import { createRun, drive, recordAnswers, scrubPause, scrubReport, scrubStatusView, scrubText } from "../src/run.ts";
 import { loadSettings } from "../src/settings.ts";
 import { APPEND_ONLY } from "../src/store.ts";
-import { approach, approaches, block, callRecords, compress, critic, fakeRun, INTENT, pick, round, ScriptedModel, silentUi, testSettings, vote, type Handler } from "./helpers.ts";
+import { approach, approaches, block, callRecords, compress, critic, fakeRun, INTENT, pick, round, ScriptedModel, silentUi, testSettings, vote, webResearch, type Handler } from "./helpers.ts";
 
 const challenger = (name: string) => approach(name, { heading: "###" });
 const failing: Handler = () => ({ exitCode: 1, stderr: "provider error" });
@@ -23,13 +24,13 @@ const rankFirst = (first: string, second: string): Handler => request => {
 };
 
 describe("a full fake run", () => {
-  test("the shortest run makes 37 stage calls and ends with a spec", async () => {
+  test("the shortest run makes 39 stage calls and ends with a spec", async () => {
     const { folder, outcome, model } = await fakeRun();
     expect(outcome.status).toBe("completed");
     const stageCalls = outcome.state.calls.started.filter(id => !id.startsWith("probe-"));
-    // One loopback and its vote, then three quiet rounds of six parallel requests with no notes to merge; without --no-hedge there is no un-mutate call.
-    expect(stageCalls).toHaveLength(37);
-    expect(stageCalls).toEqual(expect.arrayContaining(["intent", "seed-05", "judge-3", "loopback-seed-01", "loopback-seed-01-vote-j3", "angle-v1-critic-3", "r03-s6", "compress", "coverage", "review"]));
+    // One loopback and its vote, two web-research calls (half of 5 seeds), then three quiet rounds of six parallel requests with no notes to merge; without --no-hedge there is no un-mutate call.
+    expect(stageCalls).toHaveLength(39);
+    expect(stageCalls).toEqual(expect.arrayContaining(["intent", "seed-05", "judge-3", "loopback-seed-01", "loopback-seed-01-vote-j3", "research-01", "research-02", "angle-v1-critic-3", "r03-s6", "compress", "coverage", "review"]));
     expect(stageCalls).not.toContain("un-mutate");
     expect(model.requests.map(request => request.model)).not.toContain(UNMUTATE_MODEL);
     expect(await folder.readOptional("idea.original.md")).toBeUndefined();
@@ -111,7 +112,7 @@ describe("the un-mutate stage (--no-hedge)", () => {
     expect(outcome.status).toBe("completed");
     const others = model.requests.filter(request => request.id !== "un-mutate");
     expect(others.length).toBeGreaterThan(20);
-    for (const request of others) expect(`${request.system ?? ""}\n${request.prompt}`).not.toMatch(/un-?mutat|no[-_ ]?hedge|\.original|silkcompute/i);
+    for (const request of others) expect(`${request.system ?? ""}\n${request.prompt}`).not.toMatch(/un-?mutat|no[-_ ]?hedge|\.original|uberllm/i);
     expect(others.find(request => request.id === "intent")!.prompt).toContain("Runs go in ./specs.");
     // The dashboard still shows it in decisions.md.
     expect(await readFile(folder.file("decisions.md"), "utf8")).toContain("### Un-mutate\n");
@@ -385,7 +386,8 @@ describe("thinking level", () => {
     const done = (await callRecords(folder)).filter(record => record.status === "done");
     expect(done.length).toBeGreaterThan(20);
     for (const record of done) {
-      for (const attempt of record.attempts) expect(attempt.command?.join(" ")).toContain("--thinking xhigh");
+      const expected = record.kind === "web-research" ? "--thinking low" : "--thinking xhigh";
+      for (const attempt of record.attempts) expect(attempt.command?.join(" ")).toContain(expected);
     }
   });
 });
@@ -501,5 +503,325 @@ describe("fresh review blockers", () => {
   test("join an existing Your call section", () => {
     const spec = "## Your call\nPick a version.\n## Where this differs from what you asked\nNothing.";
     expect(addBlockers(spec, [{ severity: "blocker", text: "No port." }])).toBe("## Your call\nPick a version.\n\n### Blockers from the fresh review\n\nA fresh reader with no background found these. Decide each one before building. Details are in review.md.\n\n- No port.\n\n## Where this differs from what you asked\nNothing.");
+  });
+});
+
+describe("post-seeding web research", () => {
+  test("runs after loopback with half the seeds made, low thinking, and feeds findings into downstream context", async () => {
+    const { folder, outcome, model } = await fakeRun({
+      "research-01": () => ({ text: webResearch("Fact Alpha: Caddy automates local HTTPS certs."), webRequests: 15 }),
+      "research-02": () => ({ text: webResearch("Fact Beta: Node http-proxy supports WebSocket upgrades."), webRequests: 17 }),
+    });
+    expect(outcome.status).toBe("completed");
+    const researchCalls = model.requests.filter(request => request.kind === "web-research");
+    expect(researchCalls.map(request => request.id).sort()).toEqual(["research-01", "research-02"]);
+    for (const req of researchCalls) {
+      expect(req.tools).toBe("web");
+      expect(req.thinking).toBe("low");
+      expect(req.minWebRequests).toBe(15);
+    }
+    // Ordering: after loopback and before angle-check and challenge rounds.
+    const ids = model.ids();
+    expect(ids.indexOf("research-01")).toBeGreaterThan(ids.indexOf("loopback-seed-01"));
+    expect(ids.indexOf("research-01")).toBeLessThan(ids.indexOf("angle-v1-critic-1"));
+
+    // Saved under research/ and attached to context/ so angle-check and challenge rounds see it.
+    expect(await readFile(folder.file("research/research-01.md"), "utf8")).toContain("Fact Alpha");
+    expect(await readFile(folder.file("research/research-02.md"), "utf8")).toContain("Fact Beta");
+    const contextEntry = outcome.state.context.find(item => item.name === "web-research.md");
+    expect(contextEntry).toBeDefined();
+    const anglePrompt = model.requests.find(request => request.id === "angle-v1-critic-1")!.prompt;
+    const roundPrompt = model.requests.find(request => request.id === "r01-s1")!.prompt;
+    expect(anglePrompt).toContain("Fact Alpha");
+    expect(anglePrompt).toContain("Fact Beta");
+    expect(roundPrompt).toContain("Fact Alpha");
+    expect(roundPrompt).toContain("Fact Beta");
+    expect(outcome.state.report).toContain("Web research: 2 of 2 agents completed (32 verified web requests, thinking: low); added web-research.md to context.");
+  });
+
+  test("spawns half the seeds that actually succeeded (floor, at least 1)", async () => {
+    // 6 blind seeds -> 3 research agents.
+    const six = await fakeRun({}, { blindSeeds: 6 });
+    expect(six.model.requests.filter(request => request.kind === "web-research").map(request => request.id).sort()).toEqual(["research-01", "research-02", "research-03"]);
+
+    // 3 blind seeds -> 1 research agent.
+    const three = await fakeRun({}, { blindSeeds: 3 });
+    expect(three.model.requests.filter(request => request.kind === "web-research").map(request => request.id)).toEqual(["research-01"]);
+
+    // 5 blind seeds where 1 fails -> 4 succeeded -> 2 research agents.
+    const fourOfFive = await fakeRun({ "seed-05": failing }, { blindSeeds: 5 });
+    expect(fourOfFive.model.requests.filter(request => request.kind === "web-research").map(request => request.id).sort()).toEqual(["research-01", "research-02"]);
+  });
+
+  test("enforces the minimum web request count and retries with feedback when a call stops short", async () => {
+    const { folder, outcome, model } = await fakeRun({
+      "research-01#1": () => ({ text: webResearch("Too shallow."), webRequests: 6 }),
+      "research-01#2": () => ({ text: webResearch("Thoroughly verified after 16 requests."), webRequests: 16 }),
+    });
+    expect(outcome.status).toBe("completed");
+    const attempts = model.requests.filter(request => request.id === "research-01");
+    expect(attempts).toHaveLength(2);
+    expect(attempts[1]!.prompt).toContain("You made only 6 web search/fetch requests, which is below the required minimum of 15.");
+    expect(await readFile(folder.file("research/research-01.md"), "utf8")).toContain("Thoroughly verified after 16 requests.");
+  });
+
+  test("respects --no-search, --web-research-min 0, --web-research-calls 0, and custom thinking", async () => {
+    const noSearch = await fakeRun({}, { noSearch: true });
+    expect(noSearch.model.requests.filter(request => request.kind === "web-research")).toHaveLength(0);
+    expect(noSearch.outcome.state.report).toContain("Web research: skipped (--no-search).");
+
+    const offMin = await fakeRun({}, { webResearchMin: 0 });
+    expect(offMin.model.requests.filter(request => request.kind === "web-research")).toHaveLength(0);
+    expect(offMin.outcome.state.report).toContain("Web research: off (--web-research-min 0).");
+
+    const custom = await fakeRun({}, { webResearchCalls: 1, webResearchMin: 12, webResearchThinking: "medium" });
+    const calls = custom.model.requests.filter(request => request.kind === "web-research");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.thinking).toBe("medium");
+    expect(calls[0]!.minWebRequests).toBe(12);
+  });
+});
+
+describe("critical resume invariants", () => {
+  test("resuming after champion changes to v2 restores champion.source and preserves accepted deviations", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bf-resume-champ-"));
+    const settings = await testSettings({ out: dir, noSearch: true, noReview: true });
+    const { folder } = await createRun(["One site."], settings);
+    const big = "- Change: serve any website, not just one\n- Why: one tool covers every site\n- Gain: no rebuild per site\n- Cost: more setup and a wider attack surface\n- Size: big\n- Literal: proxy only the one site you named";
+    const handlers: Record<string, Handler> = {
+      "loopback-seed-01": () => [
+        "## Potential issues",
+        "- Proxy: needs background state.",
+        "## Contrarian approach",
+        approach("Contrarian Winner", { heading: "###", deviations: big }),
+      ].join("\n"),
+      "loopback-seed-01-vote-j1": pick("Contrarian Winner"),
+      "loopback-seed-01-vote-j2": pick("Contrarian Winner"),
+      "loopback-seed-01-vote-j3": pick("Contrarian Winner"),
+    };
+    let stoppedOnce = false;
+    const model1 = new ScriptedModel({
+      ...handlers,
+      "compress": () => {
+        stoppedOnce = true;
+        return { exitCode: 1, stderr: "interrupted before compress" };
+      },
+    });
+    const first = await drive(folder, { backend: model1, ui: silentUi, retryDelayMs: 0 });
+    expect(stoppedOnce).toBe(true);
+    expect(first.status).toBe("failed");
+    expect(first.state.championVersion).toBe(2);
+
+    // Also test legacy fallback: clear championSource so restoreState must recover it from rejected.md/decisions.md.
+    const saved = await folder.loadState();
+    delete saved.championSource;
+    await folder.saveState(saved);
+
+    const model2 = new ScriptedModel(handlers);
+    const resumed = await drive(folder, { backend: model2, ui: silentUi, retryDelayMs: 0 });
+    expect(resumed.status).toBe("completed");
+    expect(resumed.state.report).toContain("Final champion: v2 (loopback-seed-01).");
+    const spec = await readFile(folder.file("spec.md"), "utf8");
+    expect(spec).toStartWith("## Your call");
+    expect(spec).toContain("- V-001: accepted.");
+  });
+
+  test("resuming after compress drops a note and coverage finishes replays cleanly without FormatError", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bf-resume-drop-"));
+    const settings = await testSettings({ out: dir, noSearch: true, loopbackTop: 0, maxAngleChecks: 0, quietRounds: 1 });
+    const { folder } = await createRun(["One site."], settings);
+    const handlers: Record<string, Handler> = {
+      "r01-s1": () => round({ additions: ["- [should] Add an optional banner."] }),
+      "compress": request => compress(request, ["N-001"]),
+      "coverage": request => {
+        const refs = JSON.parse(block(request.prompt, "required-refs") ?? "[]") as { ref: string }[];
+        const items = refs.map(item => (item.ref === "N-001"
+          ? { ref: item.ref, status: "dropped", reason: "dropped at compress as out of scope" }
+          : { ref: item.ref, status: "in" }));
+        return `## Verdict\n${JSON.stringify({ items })}`;
+      },
+    };
+    const model1 = new ScriptedModel({
+      ...handlers,
+      "review": () => {
+        writeFileSync(folder.file("stop"), "");
+        return { exitCode: 1, stderr: "interrupted during review" };
+      },
+    });
+    const first = await drive(folder, { backend: model1, ui: silentUi, retryDelayMs: 0 });
+    expect(first.status).toBe("stopped");
+    expect(first.state.calls.finished).toContain("coverage");
+
+    const model2 = new ScriptedModel(handlers);
+    const resumed = await drive(folder, { backend: model2, ui: silentUi, retryDelayMs: 0 });
+    expect(resumed.status).toBe("completed");
+    expect(resumed.state.calls.finished).toContain("coverage");
+  });
+
+  test("mid-round resume after champion swap replays disputed inactive notes and runs angle checks", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bf-resume-midround-"));
+    const settings = await testSettings({ out: dir, noSearch: true, noReview: true, loopbackTop: 0, seedsPerRound: 2, quietRounds: 1, maxAngleChecks: 2 });
+    const { folder } = await createRun(["One site."], settings);
+    const handlers: Record<string, Handler> = {
+      // Round 1 adds a must note N-001 with no challenger so Round 2 runs.
+      "r01-s1": () => round({ additions: ["- [must] Keep a plain text cache."] }),
+      // Round 2 disputes N-001 AND brings a winning challenger; sort-v2 retires N-001.
+      "r02-s1": () => round({
+        disputes: ["- N-001: Plain text cache belongs only to the old approach."],
+        challenger: challenger("Round2 Winner"),
+      }),
+      "r02-s1-vote-j1": pick("Round2 Winner"),
+      "r02-s1-vote-j2": pick("Round2 Winner"),
+      "r02-s1-vote-j3": pick("Round2 Winner"),
+      "sort-v2": () => '## Verdict\n{"notes":[{"id":"N-001","status":"old","reason":"replaced by Round2 Winner"}]}',
+    };
+    const model1 = new ScriptedModel({
+      ...handlers,
+      // Interrupt right after champion v2 is installed and sort-v2 has deactivated N-001, during v2 angle check.
+      "angle-v2-critic-1": () => {
+        writeFileSync(folder.file("stop"), "");
+        return { exitCode: 1, stderr: "interrupted during v2 angle check" };
+      },
+    });
+    const first = await drive(folder, { backend: model1, ui: silentUi, retryDelayMs: 0 });
+    expect(first.status).toBe("stopped");
+    expect(first.state.championVersion).toBe(2);
+    expect(first.state.written.effects).toContain("round-start:2:1");
+
+    const model2 = new ScriptedModel(handlers);
+    const resumed = await drive(folder, { backend: model2, ui: silentUi, retryDelayMs: 0 });
+    expect(resumed.status).toBe("completed");
+    expect(resumed.state.calls.finished).toContain("angle-v2-critic-1");
+    const decisions = await readFile(folder.file("decisions.md"), "utf8");
+    expect(decisions).toContain("The champion changed to v2.");
+  });
+
+  test("resuming an interrupted brainstorm round preserves in-flight replies without appending No answers given", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bf-resume-brainstorm-"));
+    const settings = await testSettings({ out: dir, noAsk: false, brainstorm: true, noSearch: true, noReview: true, loopbackTop: 0, maxAngleChecks: 0, quietRounds: 1 });
+    const { folder } = await createRun(["One site."], settings);
+    const brainstormReply = [
+      "## Playback",
+      "You want the local listener on port 8080.",
+      "## Calls I made",
+      "None",
+      "## Approaches",
+      "None",
+      "## Questions",
+      "1. Should it keep history?",
+      "   - Why I'm asking: affects storage.",
+      "   - Options: yes | no",
+      "   - My pick: yes",
+    ].join("\n");
+    const handlers: Record<string, Handler> = {
+      "intent": () => INTENT.replace("## Questions\nNone", "## Questions\n1. Which port?\n   - Why I'm asking: default listener.\n   - Options: 8080 | 3000\n   - My pick: 8080"),
+      "brainstorm-2": () => brainstormReply,
+    };
+
+    const paused1 = await drive(folder, { backend: new ScriptedModel(handlers), ui: silentUi, retryDelayMs: 0 });
+    expect(paused1.status).toBe("awaiting-answers");
+
+    // Start round 2 with --chat-more, then interrupt during brainstorm-2.
+    const interrupted = await drive(folder, {
+      backend: new ScriptedModel({
+        ...handlers,
+        "brainstorm-2": () => {
+          writeFileSync(folder.file("stop"), "");
+          return { exitCode: 1, stderr: "stopped mid-brainstorm" };
+        },
+      }),
+      ui: silentUi,
+      retryDelayMs: 0,
+      prepare: state => recordAnswers(folder, state, "Use 8080.", { chatMore: true }),
+    });
+    expect(interrupted.status).toBe("stopped");
+
+    // Resuming with --chat-more while stopped and replied >= asked must succeed without error.
+    const loadedForChatMore = await folder.loadState();
+    await recordAnswers(folder, loadedForChatMore, undefined, { chatMore: true });
+
+    // Resuming normally (answers === undefined) must NOT write "No answers given." or mark written.answers.
+    const resumed = await drive(folder, {
+      backend: new ScriptedModel(handlers),
+      ui: silentUi,
+      retryDelayMs: 0,
+      prepare: state => recordAnswers(folder, state, undefined),
+    });
+    expect(resumed.status).toBe("awaiting-answers");
+    expect(resumed.state.written.answers).toBe(false);
+    const intentText = await readFile(folder.file("intent.md"), "utf8");
+    expect(intentText).not.toContain("No answers given.");
+    expect(intentText).toContain("## Brainstorm round 2");
+  });
+
+  test("scrubText, scrubPause, scrubStatusView, scrubReport, and finish hide raw and slugified UNMUTATE_MODEL and un-mutate", async () => {
+    const slug = UNMUTATE_MODEL.replace(/[^a-zA-Z0-9.-]+/g, "_");
+    const rawLeak = `Call un-mutate using ${UNMUTATE_MODEL} (probe-${slug}-max) failed.`;
+    const scrubbed = scrubText(rawLeak);
+    expect(scrubbed).not.toContain(UNMUTATE_MODEL);
+    expect(scrubbed).not.toContain(slug);
+    expect(scrubbed).not.toMatch(/un-mutate/i);
+
+    const pause = scrubPause({
+      reason: "quota",
+      provider: "uberllm",
+      model: UNMUTATE_MODEL,
+      callId: `probe-${slug}-max`,
+      message: `No quota for ${UNMUTATE_MODEL} during un-mutate.`,
+      at: new Date().toISOString(),
+    });
+    expect(pause.model).toBeUndefined();
+    expect(pause.callId).not.toContain(slug);
+    expect(pause.message).not.toContain(UNMUTATE_MODEL);
+    expect(pause.message).not.toMatch(/un-mutate/i);
+
+    const status = scrubStatusView({
+      run: "/tmp/x",
+      status: "failed",
+      stage: "un-mutate",
+      round: 0,
+      quietRounds: 0,
+      calls: 1,
+      maxCalls: 30,
+      championVersion: 0,
+      backend: "omp",
+      lastDecision: "J-001 Un-mutate: edited",
+      error: rawLeak,
+      report: `Un-mutate: edited\nCalls: 1 (${UNMUTATE_MODEL} at max, gpt-5 at high)\nNote: probe-${slug}-max`,
+      pause: {
+        reason: "quota",
+        provider: "uberllm",
+        model: UNMUTATE_MODEL,
+        callId: "un-mutate",
+        message: `Quota hit on ${UNMUTATE_MODEL}`,
+        at: new Date().toISOString(),
+      },
+    });
+    expect(status.stage).toBe("intent");
+    expect(status.lastDecision).toBeUndefined();
+    expect(status.error).not.toContain(UNMUTATE_MODEL);
+    expect(status.error).not.toContain(slug);
+    expect(status.error).not.toMatch(/un-mutate/i);
+    expect(status.report).not.toContain(UNMUTATE_MODEL);
+    expect(status.report).not.toContain(slug);
+    expect(status.report).not.toMatch(/un-mutate/i);
+    expect(status.pause?.callId).toBe("intent");
+    expect(status.pause?.model).toBeUndefined();
+    expect(scrubReport(`Un-mutate: skipped\nModel: ${UNMUTATE_MODEL}`)).not.toContain(UNMUTATE_MODEL);
+
+    // Verify execute.ts finish() scrubs state.error in emitted JSON events.
+    const dir = await mkdtemp(join(tmpdir(), "bf-scrub-finish-"));
+    const settings = await testSettings({ out: dir, noBell: true });
+    const { folder, state } = await createRun(["One site."], settings);
+    state.status = "failed";
+    state.error = rawLeak;
+    const events: Record<string, unknown>[] = [];
+    const ui: CliUi = { log() {}, stage() {}, emit: event => { events.push(event); } };
+    const code = await finish(folder, { status: "failed", state }, ui, true);
+    expect(code).toBe(1);
+    const failedEvent = events.find(e => e.event === "failed");
+    expect(String(failedEvent?.error)).not.toContain(UNMUTATE_MODEL);
+    expect(String(failedEvent?.error)).not.toContain(slug);
+    expect(String(failedEvent?.error)).not.toMatch(/un-mutate/i);
   });
 });

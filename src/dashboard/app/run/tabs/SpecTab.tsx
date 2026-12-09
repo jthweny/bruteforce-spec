@@ -15,17 +15,34 @@ import { openChampionLatest } from "./ChampionTab.tsx";
 import { DocReader } from "./DocReader.tsx";
 import { ReadingPanel } from "./ReadingPanel.tsx";
 
-const DOCS = [
-  { key: "spec", title: "Spec", file: "spec.md" },
+type DocKey = "spec" | "review" | "report" | "research";
+
+type Doc = {
+  key: DocKey;
+  title: string;
+  file: string;
+  /** The call that writes the document; while it runs, its streamed answer is shown as the draft. */
+  writtenBy?: "compress" | "research-report";
+};
+
+/** The documents of a run, the one it exists to write first. */
+type DocSet = readonly [main: Doc, ...others: Doc[]];
+
+const SPEC_DOCS: DocSet = [
+  { key: "spec", title: "Spec", file: "spec.md", writtenBy: "compress" },
   { key: "review", title: "Review", file: "review.md" },
   { key: "report", title: "Report", file: "report.md" },
-] as const;
+];
 
-type DocKey = (typeof DOCS)[number]["key"];
+/** A research-only run writes no spec and has no review: its document is research-report.md, beside the run report. */
+const RESEARCH_DOCS: DocSet = [
+  { key: "research", title: "Research report", file: "research-report.md", writtenBy: "research-report" },
+  { key: "report", title: "Run report", file: "report.md" },
+];
 
 const PASS_DIR = /^passes\/pass-(\d+)\//;
 
-/** What the tab shows: a file (maybe from an earlier pass), the live compress draft, inline report text, or nothing. */
+/** What the tab shows: a file (maybe from an earlier pass), the live draft of the main document, inline report text, or nothing. */
 type Source =
   | { kind: "file"; path: string; pass: number; tag: string | undefined }
   | { kind: "live"; text: string }
@@ -34,10 +51,15 @@ type Source =
 
 const passPath = (pass: number, file: string): string => `passes/pass-${pass}/${file}`;
 
-/** The spec, its review and the report, read as documents; the spec falls back to the live draft, then an earlier pass. */
+/**
+ * The run's documents, read as documents: the spec, its review and the run report, or on a research-only run the
+ * research report and the run report. The main one falls back to its live draft, then to an earlier pass.
+ */
 export const SpecTab: FC = () => {
-  const { runId, detail, files, running } = useRunData();
-  const [docKey, setDocKey] = useState<DocKey>("spec");
+  const { runId, detail, files, running, research } = useRunData();
+  const docs = research ? RESEARCH_DOCS : SPEC_DOCS;
+  const [main] = docs;
+  const [docKey, setDocKey] = useState<DocKey>(main.key);
   const [picked, setPicked] = useState<number | undefined>(undefined);
   const [diffing, setDiffing] = useState(false);
   const refs = useIdRefs();
@@ -52,11 +74,11 @@ export const SpecTab: FC = () => {
   }, [files]);
   const currentPass = detail.state.pass ?? (passes.length > 0 ? Math.max(...passes) + 1 : 1);
 
-  const compress = useMemo(() => detail.calls.findLast(call => call.kind === "compress" && call.status === "running"), [detail.calls]);
-  const compressAttempt = compress ? openAttempt(compress) : undefined;
-  const draft = useLiveText(running && compressAttempt ? attemptPath(compressAttempt, "output") : undefined, 0);
+  const writer = useMemo(() => detail.calls.findLast(call => call.kind === main.writtenBy && call.status === "running"), [detail.calls, main.writtenBy]);
+  const writerAttempt = writer ? openAttempt(writer) : undefined;
+  const draft = useLiveText(running && writerAttempt ? attemptPath(writerAttempt, "output") : undefined, 0);
 
-  const doc = DOCS.find(item => item.key === docKey) ?? DOCS[0];
+  const doc = docs.find(item => item.key === docKey) ?? main;
   const source = useMemo((): Source => {
     if (picked !== undefined && picked < currentPass) {
       const path = passPath(picked, doc.file);
@@ -64,14 +86,15 @@ export const SpecTab: FC = () => {
     }
     if (files.has(doc.file)) return { kind: "file", path: doc.file, pass: currentPass, tag: undefined };
     if (doc.key === "report" && detail.state.report !== undefined) return { kind: "inline", text: detail.state.report };
-    if (doc.key !== "spec") return { kind: "none" };
+    if (doc !== main) return { kind: "none" };
     if (draft !== undefined) return { kind: "live", text: draft };
-    const newest = passes.findLast(pass => files.has(passPath(pass, "spec.md")));
+    const newest = passes.findLast(pass => files.has(passPath(pass, main.file)));
     if (newest !== undefined) {
-      return { kind: "file", path: passPath(newest, "spec.md"), pass: newest, tag: `Pass ${newest}, earlier · rounds reopened, now round ${detail.state.round}` };
+      const reopened = main.key === "research" ? "being researched again" : `rounds reopened, now round ${detail.state.round}`;
+      return { kind: "file", path: passPath(newest, main.file), pass: newest, tag: `Pass ${newest}, earlier · ${reopened}` };
     }
     return { kind: "none" };
-  }, [currentPass, detail.state.report, detail.state.round, doc, draft, files, passes, picked]);
+  }, [currentPass, detail.state.report, detail.state.round, doc, draft, files, main, passes, picked]);
 
   const previousPath = source.kind === "file" && source.pass > 1 ? passPath(source.pass - 1, doc.file) : undefined;
   const canDiff = previousPath !== undefined && files.has(previousPath);
@@ -91,17 +114,16 @@ export const SpecTab: FC = () => {
   }, []);
   const renderText = useCallback((text: string) => refs(text, "diff") ?? text, [refs]);
 
-  const available = (key: DocKey): boolean => {
-    const file = DOCS.find(item => item.key === key)?.file ?? "";
-    if (picked !== undefined && picked < currentPass) return files.has(passPath(picked, file));
-    return files.has(file) || (key === "report" && detail.state.report !== undefined) || (key === "spec");
+  const available = (item: Doc): boolean => {
+    if (picked !== undefined && picked < currentPass) return files.has(passPath(picked, item.file));
+    return files.has(item.file) || (item.key === "report" && detail.state.report !== undefined) || item === main;
   };
 
   const toolbar = (
     <>
       <div role="group" aria-label="Document" className={segmentGroup()}>
-        {DOCS.map(item => (
-          <button key={item.key} type="button" aria-pressed={item.key === docKey} disabled={!available(item.key)} onClick={() => pickDoc(item.key)} className={segment({ class: "disabled:opacity-50" })}>
+        {docs.map(item => (
+          <button key={item.key} type="button" aria-pressed={item === doc} disabled={!available(item)} onClick={() => pickDoc(item.key)} className={segment({ class: "disabled:opacity-50" })}>
             {item.title}
           </button>
         ))}
@@ -116,9 +138,11 @@ export const SpecTab: FC = () => {
           <option value="current">Pass {currentPass} (current)</option>
         </select>
       ) : null}
-      <Button intent="quiet" size="sm" onClick={openChampionLatest}>
-        History
-      </Button>
+      {research ? null : (
+        <Button intent="quiet" size="sm" onClick={openChampionLatest}>
+          History
+        </Button>
+      )}
       {source.kind === "file" && source.pass > 1 ? (
         <Button intent="quiet" size="sm" aria-pressed={showDiff} disabled={!canDiff} onClick={toggleDiff} title={canDiff ? undefined : `Pass ${source.pass - 1} has no ${doc.file}`}>
           Diff with pass {source.pass - 1}
@@ -132,7 +156,7 @@ export const SpecTab: FC = () => {
   if (source.kind === "none") {
     return (
       <ReadingPanel toolbar={toolbar}>
-        <NoDocument docKey={docKey} completed={detail.summary.status === "completed"} round={detail.state.round} flowHref={runHref(runId, "calls")} />
+        <NoDocument doc={doc} main={main} completed={detail.summary.status === "completed"} round={detail.state.round} flowHref={runHref(runId, "calls")} />
       </ReadingPanel>
     );
   }
@@ -182,15 +206,24 @@ const fileProblem = (text: FileText | undefined, path: string): ReactNode => {
   }
 };
 
-type NoDocumentProps = { docKey: DocKey; completed: boolean; round: number; flowHref: string };
+type NoDocumentProps = {
+  doc: Doc;
+  /** The document the run exists to write: spec.md, or research-report.md on a research-only run. */
+  main: Doc;
+  completed: boolean;
+  round: number;
+  flowHref: string;
+};
 
-const NoDocument: FC<NoDocumentProps> = ({ docKey, completed, round, flowHref }) => {
-  if (docKey === "review") return <Notice>No review yet.</Notice>;
-  if (docKey === "report") return <Notice>No report yet.</Notice>;
-  if (completed) return <Notice>The run completed without spec.md.</Notice>;
+const NoDocument: FC<NoDocumentProps> = ({ doc, main, completed, round, flowHref }) => {
+  if (doc.key === "review") return <Notice>No review yet.</Notice>;
+  if (doc.key === "report") return <Notice>No report yet.</Notice>;
+  if (completed) return <Notice>The run completed without {main.file}.</Notice>;
   return (
     <Notice>
-      No spec yet. It is written after the rounds; the run is in round {round}.{" "}
+      {main.key === "research"
+        ? "No research report yet. It is written last, after the web research layers and the judges' ratings."
+        : `No spec yet. It is written after the rounds; the run is in round ${round}.`}{" "}
       <a href={flowHref} className="text-accent underline underline-offset-2 hover:text-accent-hover">
         Flow
       </a>

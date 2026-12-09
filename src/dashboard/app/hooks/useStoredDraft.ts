@@ -20,11 +20,20 @@ const readDraft = <T,>(key: string | undefined, initial: T, kind: "local" | "ses
   }
 };
 
+type DraftStorageOptions<T> = {
+  storage?: "local" | "session";
+  forStorage?: (value: T) => T;
+};
+
 /**
  * A draft kept as JSON in localStorage (or sessionStorage) under `key`: answers, Steer fields, a queued follow-up.
  * With no key it is plain state. A new key loads that key's draft. `clear` removes it and goes back to `initial`.
  */
-export const useStoredDraft = <T,>(key: string | undefined, initial: T, storage: "local" | "session" = "local"): [T, (next: T | ((previous: T) => T)) => void, () => void] => {
+export const useStoredDraft = <T,>(
+  key: string | undefined,
+  initial: T,
+  { storage = "local", forStorage }: DraftStorageOptions<T> = {},
+): [T, (next: T | ((previous: T) => T)) => void, () => void] => {
   const [state, setState] = useState(() => ({ key, value: readDraft(key, initial, storage) }));
   const value = state.key === key ? state.value : readDraft(key, initial, storage);
 
@@ -41,14 +50,14 @@ export const useStoredDraft = <T,>(key: string | undefined, initial: T, storage:
       const resolved = typeof next === "function" ? (next as (previous: T) => T)(base) : next;
       if (key !== undefined) {
         try {
-          storageOf(storage)?.setItem(key, JSON.stringify(resolved));
+          storageOf(storage)?.setItem(key, JSON.stringify(forStorage ? forStorage(resolved) : resolved));
         } catch {
           /* Quota or private mode: the draft lives in memory only. */
         }
       }
       return { key, value: resolved };
     });
-  }, [initial, key, storage]);
+  }, [forStorage, initial, key, storage]);
 
   const clear = useCallback(() => {
     if (key !== undefined) {

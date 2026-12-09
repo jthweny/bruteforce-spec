@@ -184,6 +184,7 @@ const BAR_STATES: Record<RunStatusName, BarState> = {
   "stopped": "done",
   "failed": "failed",
   "completed": "done",
+  "paused": "wait",
 };
 
 /** The rail's static hairline: live work leads, finished runs rest quietly. */
@@ -193,6 +194,7 @@ const HAIRLINES: Record<RunStatusName, string> = {
   "stopped": "bg-bar-done opacity-40",
   "failed": "bg-bad",
   "completed": "bg-bar-done opacity-40",
+  "paused": "bg-wait",
 };
 
 type RailRowProps = {

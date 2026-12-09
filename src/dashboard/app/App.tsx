@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useState, type FC } from "react";
 import { useHotkeys, type HotkeyMap } from "./hooks/useHotkeys.ts";
+import { MemoryProvider } from "./hooks/useMemory.ts";
 import { useMeta, type MetaState } from "./hooks/useMeta.ts";
+import { NotificationsProvider } from "./hooks/useNotifications.ts";
 import { useRoute } from "./hooks/useRoute.ts";
 import { useRuns, type RunsState } from "./hooks/useRuns.ts";
+import { cn } from "./lib/cn.ts";
 import { NEW_HREF, parseHash, type Route } from "./lib/route.ts";
 import { waitingCount } from "./lib/runList.ts";
 import { NewSpecPage } from "./new/NewSpecPage.tsx";
@@ -13,6 +16,7 @@ import { KEYS_POPOVER_ID } from "./shell/KeysPopover.tsx";
 import { NotFound } from "./shell/NotFound.tsx";
 import { ServerBanner } from "./shell/ServerBanner.tsx";
 import { Sidebar } from "./shell/Sidebar.tsx";
+import { ToastStack } from "./shell/ToastStack.tsx";
 import { showPopover } from "./ui/Popover.tsx";
 
 /** Global keys; 1–6, f, [ and ] belong to the run page. */
@@ -27,6 +31,7 @@ const HOTKEYS: HotkeyMap = {
   "n": () => {
     location.hash = NEW_HREF;
   },
+
   "?": () => {
     if (document.getElementById(KEYS_POPOVER_ID)) {
       showPopover(KEYS_POPOVER_ID);
@@ -37,11 +42,11 @@ const HOTKEYS: HotkeyMap = {
 const pageTitle = (route: Route): string => {
   switch (route.page) {
     case "new":
-      return "New spec, bruteforce-spec";
+      return "New spec, bruteforce-loop";
     case "run":
-      return `${route.id}, bruteforce-spec`;
+      return `${route.id}, bruteforce-loop`;
     default:
-      return "bruteforce-spec dashboard";
+      return "bruteforce-loop dashboard";
   }
 };
 
@@ -93,13 +98,18 @@ export const App: FC = () => {
   const withSidebar = route.page === "run" || route.page === "new";
 
   return (
-    <div className="flex min-h-dvh bg-bg">
-      {withSidebar ? <Sidebar runs={runs} meta={meta} query={query} onQuery={setQuery} activeId={activeRun} /> : null}
-      <main className="min-w-0 flex-1 overflow-x-clip px-4">
-        <ServerBanner runs={runs} />
-        <Page route={route} runs={runs} meta={meta} query={query} onQuery={setQuery} homeEntrance={homeEntrance} />
-      </main>
-    </div>
+    <MemoryProvider>
+      <NotificationsProvider runs={runs}>
+        <div className="flex min-h-dvh bg-bg">
+          {withSidebar ? <Sidebar runs={runs} meta={meta} query={query} onQuery={setQuery} activeId={activeRun} /> : null}
+          <main className={cn("min-w-0 flex-1 overflow-x-clip px-4", route.page === "new" && "lg:px-6")}>
+            <ServerBanner runs={runs} />
+            <Page route={route} runs={runs} meta={meta} query={query} onQuery={setQuery} homeEntrance={homeEntrance} />
+          </main>
+          <ToastStack />
+        </div>
+      </NotificationsProvider>
+    </MemoryProvider>
   );
 };
 
@@ -118,7 +128,7 @@ const Page: FC<PageProps> = ({ route, runs, meta, query, onQuery, homeEntrance }
     case "home":
       return <HomePage runs={runs} meta={meta} query={query} onQuery={onQuery} entrance={homeEntrance} />;
     case "new":
-      return <NewSpecPage meta={meta} />;
+      return <NewSpecPage meta={meta} runs={runs} template={route.template} />;
     case "run":
       return <RunPage key={route.id} id={route.id} tab={route.tab} call={route.call} meta={meta} />;
     case "unknown":

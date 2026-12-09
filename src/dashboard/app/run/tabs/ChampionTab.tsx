@@ -4,6 +4,7 @@ import { useRunModel } from "../../hooks/useRunModel.ts";
 import { useRunTexts, type FileText } from "../../hooks/useRunTexts.ts";
 import { cn } from "../../lib/cn.ts";
 import { useFlash } from "../../lib/motion.ts";
+import { runHref } from "../../lib/route.ts";
 import type { TimelineEvent } from "../../lib/parse/types.ts";
 import { Button } from "../../ui/Button.tsx";
 import { DiffView } from "../../ui/DiffView.tsx";
@@ -37,7 +38,7 @@ const textOf = (text: FileText | undefined): string | undefined => {
 
 /** Champion history as events: Read a row, or Diff it against any champion text. */
 export const ChampionTab: FC = () => {
-  const { detail } = useRunData();
+  const { runId, detail, research } = useRunData();
   const { timeline } = useRunModel();
   const [selectedKey, setSelectedKey] = useState<string | undefined>(undefined);
   const [mode, setMode] = useState<Mode>("read");
@@ -100,6 +101,16 @@ export const ChampionTab: FC = () => {
   const renderText = useCallback((text: string) => refs(text, "diff") ?? text, [refs]);
 
   if (!selected) {
+    if (research) {
+      return (
+        <Notice>
+          A research-only run picks no champion: its seeds write research briefs and its judges rate the findings.{" "}
+          <a href={runHref(runId, "spec")} className="text-accent underline underline-offset-2 hover:text-accent-hover">
+            Report
+          </a>
+        </Notice>
+      );
+    }
     return <Notice>No champion yet. The first judge picks one.</Notice>;
   }
 

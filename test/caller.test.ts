@@ -1,13 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { execFile } from "node:child_process";
-import { mkdir, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Caller, rateLimitDelayMs, type RunContext } from "../src/caller.ts";
+import { Caller, QuotaSignal, rateLimitDelayMs, type RunContext } from "../src/caller.ts";
 import { AwakeClock, startAwakeTimeout, type ClockEnv } from "../src/clock.ts";
 import type { ModelBackend, ModelOutput, ModelRequest } from "../src/contracts.ts";
 import { testSettings, silentUi } from "./helpers.ts";
-import { RunFolder, type RunState } from "../src/store.ts";
+import { RunFolder, RunningError, type RunState } from "../src/store.ts";
 
 async function context(folderName?: string, overrides: Parameters<typeof testSettings>[0] = {}): Promise<{ folder: RunFolder; state: RunState; run: RunContext }> {
   const settings = await testSettings(overrides);
@@ -39,6 +39,62 @@ describe("persisted model-call recovery", () => {
     expect(run.state.cooldowns?.omp).toBeGreaterThan(0);
   });
 
+
+  test("a long quota reset aborts only the failing call and remembers its actual model", async () => {
+    const { run } = await context();
+    run.state.settings.model = "openai/empty-account";
+    run.state.settings.backend = "omp";
+    run.state.thinking["openai/empty-account"] = "max";
+    const backend: ModelBackend = { async callModel(request) {
+      if (request.model === "openai/empty-account") return out("", 1, "Error: usage_limit_reached. The usage limit has been reached. Resets in 2h.");
+      return out("saved");
+    } };
+    const caller = new Caller(run, backend, 0);
+    await expect(caller.call({ id: "compress", kind: "compress", model: "openai/empty-account", prompt: "p", parse: text => text })).rejects.toThrow(/no usable quota/);
+    expect(run.state.pause).toMatchObject({ reason: "quota", provider: "openai", model: "openai/empty-account", callId: "compress" });
+    expect(run.state.calls.finished).not.toContain("compress");
+    expect((await caller.record("compress"))?.attempts[0]).toMatchObject({ backend: "omp", model: "openai/empty-account" });
+  });
+  test("account exhaustion without reset pauses and explicit resume bypasses only its saved cooldown", async () => {
+    const { run } = await context();
+    run.state.thinking["(omp default)"] = "max";
+    run.state.cooldowns = { omp: Date.now() + 3_600_000, other: Date.now() + 3_600_000 };
+    const backend: ModelBackend = { async callModel(request) {
+      if (request.attempt === 1) return out("", 1, "insufficient_quota: usage_limit_reached");
+      return out("## Answer\nrecovered");
+    } };
+    const spec = { id: "compress", kind: "compress" as const, prompt: "p", parse: (text: string) => text };
+    await expect(new Caller(run, backend, 0).call(spec)).rejects.toThrow(/quota/);
+    expect(run.state.pause).toMatchObject({ reason: "quota", provider: "omp", callId: "compress" });
+    expect(run.state.pause?.resetsAt).toBeUndefined();
+    run.quotaResumeProvider = "omp";
+    const caller = new Caller(run, backend, 0);
+    await caller.reopen([]);
+    delete run.state.pause;
+    expect((await caller.call(spec)).ok).toBe(true);
+  });
+
+  test("quota batch saves a completed sibling before pausing", async () => {
+    const { run } = await context(undefined, { parallel: 2 });
+    run.state.thinking["(omp default)"] = "max";
+    const siblingStarted = Promise.withResolvers<void>();
+    const allowsiblingFinish = Promise.withResolvers<void>();
+    const backend: ModelBackend = { async callModel(request) {
+      if (request.id === "seed-01") return out("", 1, "usage_limit_reached");
+      siblingStarted.resolve();
+      await allowsiblingFinish.promise;
+      return out("## Approach\nsaved");
+    } };
+    const pending = new Caller(run, backend, 0).callBatch([
+      { id: "seed-01", kind: "seed", prompt: "p", parse: s => s },
+      { id: "seed-02", kind: "seed", prompt: "p", parse: s => s },
+    ]);
+    await siblingStarted.promise;
+    allowsiblingFinish.resolve();
+    await expect(pending).rejects.toThrow(/quota/);
+    expect(run.state.calls.finished).toContain("seed-02");
+    expect((await readFile(run.folder.file("calls/seed-02.json"), "utf8"))).toContain('"done"');
+  });
   test("a spent quota on one provider does not hold back calls to another provider", async () => {
     const { run } = await context(); run.state.thinking["google-vertex/gemini-4-carbon"] = "max";
     run.state.cooldowns = { "antigravity-cli": Date.now() + 3_600_000 };
@@ -232,5 +288,114 @@ describe("persisted model-call recovery", () => {
     const result = await new Caller(run, backend, 0).call({ id: "drift-1", kind: "vote", prompt: "orig", parse: (text: string) => text });
     expect(result).toEqual({ ok: true, value: "recovered", text: "recovered" });
     expect(calls).toBe(5);
+  });
+
+  test("rateLimitDelayMs converts HTTP Retry-After seconds to ms while keeping explicit ms values", () => {
+    expect(rateLimitDelayMs("429 Too Many Requests Retry-After: 30")).toBe(30_000);
+    expect(rateLimitDelayMs("429 Too Many Requests Retry-After: 30s")).toBe(30_000);
+    expect(rateLimitDelayMs("429 rate_limit_error retry-after=120")).toBe(120_000);
+    expect(rateLimitDelayMs("429 rate_limit_error retry-after: 500ms")).toBe(500);
+    expect(rateLimitDelayMs("429 rate_limit_error retry-after-ms: 750")).toBe(750);
+  });
+
+  test("quota failure stops parallel retrying and queued siblings in callBatch immediately", async () => {
+    const { run } = await context(undefined, { parallel: 2 });
+    run.state.thinking["(omp default)"] = "max";
+    const calls: string[] = [];
+    const siblingRunning = Promise.withResolvers<void>();
+    const releaseSibling = Promise.withResolvers<void>();
+    const quotaSaved = Promise.withResolvers<void>();
+    const originalSave = run.save;
+    run.save = async () => {
+      await originalSave();
+      if (run.state.pause?.reason === "quota") quotaSaved.resolve();
+    };
+    const backend: ModelBackend = {
+      async callModel(request) {
+        calls.push(`${request.id}#${request.attempt}`);
+        if (request.id === "s1") {
+          await siblingRunning.promise;
+          return out("", 1, "usage_limit_reached");
+        }
+        if (request.id === "s2") {
+          siblingRunning.resolve();
+          await releaseSibling.promise;
+          return out("", 1, "transient network error");
+        }
+        return out("should not launch");
+      },
+    };
+    const pending = new Caller(run, backend, 10).callBatch([
+      { id: "s1", kind: "seed", prompt: "p", parse: s => s },
+      { id: "s2", kind: "seed", prompt: "p", parse: s => s },
+      { id: "s3", kind: "seed", prompt: "p", parse: s => s },
+    ]);
+    await quotaSaved.promise;
+    releaseSibling.resolve();
+    await expect(pending).rejects.toBeInstanceOf(QuotaSignal);
+    // s2 must not retry after quota failure, and queued s3 must never launch.
+    expect(calls).toEqual(["s1#1", "s2#1"]);
+  });
+
+  test("FORMAT_RETRY does not re-enforce minWebRequests or minThinkingTokens once already met", async () => {
+    const { run } = await context(undefined, { minThinkingTokens: 500 });
+    run.state.thinking["(omp default)"] = "max";
+    const seen: ModelRequest[] = [];
+    const backend: ModelBackend = {
+      async callModel(request) {
+        seen.push(request);
+        if (request.attempt === 1) {
+          return { ...out("missing heading"), webRequests: 6, thinkingTokens: 800 };
+        }
+        return { ...out("## Answer\nFormatted properly."), webRequests: 0, thinkingTokens: 20 };
+      },
+    };
+    const result = await new Caller(run, backend, 0).call({
+      id: "research-01",
+      kind: "web-research",
+      tools: "web",
+      minWebRequests: 5,
+      prompt: "research",
+      parse: text => {
+        if (!text.startsWith("## Answer")) throw new Error("Missing ## Answer");
+        return text;
+      },
+    });
+    expect(result.ok).toBe(true);
+    expect(seen).toHaveLength(2);
+    expect(seen[0]!.minWebRequests).toBe(5);
+    expect(seen[0]!.system).toContain("Spend at least 500 tokens of thinking");
+    expect(seen[1]!.minWebRequests).toBeUndefined();
+    expect(seen[1]!.system).not.toContain("Spend at least 500 tokens of thinking");
+    expect(run.state.minThinkingDropped).toBeUndefined();
+  });
+
+  test("RunFolder.lock acquires atomically and safely reclaims stale locks under contention", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "store-lock-"));
+    const f1 = new RunFolder(dir);
+    const f2 = new RunFolder(dir);
+    const f3 = new RunFolder(dir);
+
+    // Concurrent lock on empty folder: exactly one wins, run.lock has valid pid, no temp files remain.
+    const initial = await Promise.allSettled([f1.lock(), f2.lock(), f3.lock()]);
+    expect(initial.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(initial.filter(r => r.status === "rejected")).toHaveLength(2);
+    for (const r of initial) {
+      if (r.status === "rejected") expect(r.reason).toBeInstanceOf(RunningError);
+    }
+    expect(await readFile(f1.file("run.lock"), "utf8")).toBe(String(process.pid));
+    expect(await readdir(dir)).toEqual(["run.lock"]);
+    await f1.unlock();
+
+    // Concurrent contention over a stale lock: exactly one reclaims it and keeps its inode intact.
+    await writeFile(f1.file("run.lock"), "999999999");
+    const staleRace = await Promise.allSettled([f1.lock(), f2.lock(), f3.lock()]);
+    expect(staleRace.filter(r => r.status === "fulfilled")).toHaveLength(1);
+    expect(staleRace.filter(r => r.status === "rejected")).toHaveLength(2);
+    const info = await stat(f1.file("run.lock"));
+    expect(info.size).toBeGreaterThan(0);
+    expect(await readFile(f1.file("run.lock"), "utf8")).toBe(String(process.pid));
+    expect(await readdir(dir)).toEqual(["run.lock"]);
+    await f1.unlock();
   });
 });

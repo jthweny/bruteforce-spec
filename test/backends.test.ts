@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { claudeResult, claudeStream } from "../src/backends/claude.ts";
-import { codexErrors, codexStream } from "../src/backends/codex.ts";
+import { codexErrors, codexStream, codexWebRequests } from "../src/backends/codex.ts";
 import { createBackend } from "../src/backends/index.ts";
 import { OmpModel, ompResult, ompStream } from "../src/backends/omp.ts";
 import { OpenAIModel, openaiStream } from "../src/backends/openai.ts";
@@ -85,14 +85,27 @@ describe.each(Object.keys(backends) as BackendName[])("the full fake run through
 
     const level = outcome.state.thinking[`(${name} default)`];
     expect(level).toBe("max");
-    // The OpenAI API has no "max" reasoning effort; xhigh is its highest.
-    for (const item of seen) expect(item.thinking).toBe(name === "openai" ? "xhigh" : level!);
+    // The OpenAI API has no "max" reasoning effort; xhigh is its highest. Post-seeding web-research runs at "low".
+    for (const item of seen) {
+      const isWebResearch = /^Research concrete technical questions/.test(item.stdin);
+      expect(item.thinking).toBe(isWebResearch ? "low" : name === "openai" ? "xhigh" : level!);
+    }
     const webCalls = records.filter(record => record.tools === "web").length;
     const editCalls = records.filter(record => record.tools === "edit").length;
     expect(seen.filter(item => item.web)).toHaveLength(name === "openai" ? 0 : webCalls);
     expect(seen.filter(item => item.edit)).toHaveLength(editCalls);
     expect(webCalls).toBeGreaterThan(0);
     expect(editCalls).toBe(1);
+    if (name !== "openai") {
+      const researchRecords = records.filter(record => record.kind === "web-research");
+      expect(researchRecords).toHaveLength(2);
+      for (const record of researchRecords) {
+        expect(record.thinking).toBe("low");
+        expect(record.attempts.at(-1)?.webRequests).toBe(15);
+      }
+    } else {
+      expect(records.filter(record => record.kind === "web-research")).toHaveLength(0);
+    }
     // Each attempt streamed its thinking into a live file that stays, and out.md ends as the final answer.
     for (const { id } of records) {
       const record = JSON.parse(await readFile(folder.file(`calls/${id}.json`), "utf8")) as CallRecord;
@@ -198,6 +211,29 @@ describe("stream parsers handle lines split anywhere", () => {
     expect(feed(codexStream, stdout, size)).toEqual({ thinking: "Step one\n\nStep two", text: "Hello" });
     expect(codexErrors(stdout)).toEqual([]);
     expect(codexErrors(ndjson({ type: "error", message: "stream disconnected" }, { type: "turn.failed", error: { message: "429 Too Many Requests" } }))).toEqual(["stream disconnected", "429 Too Many Requests"]);
+  });
+  test("backend result parsers count web_search and web_fetch requests across omp, claude and codex", () => {
+    const ompOut = ndjson(
+      { type: "tool_execution_start", toolName: "web_search" },
+      { type: "tool_execution_start", toolName: "web_fetch" },
+      { type: "tool_execution_start", toolName: "read" },
+      { type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] } },
+    );
+    expect(ompResult(ompOut)).toEqual({ text: "Done\n", webRequests: 2 });
+
+    const claudeOut = ndjson(
+      { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", name: "WebSearch" }, { type: "tool_use", name: "WebFetch" }, { type: "tool_use", name: "Read" }] } },
+      { type: "result", subtype: "success", is_error: false, result: "Done" },
+    );
+    expect(claudeResult(claudeOut)).toEqual({ text: "Done", webRequests: 2 });
+
+    const codexOut = ndjson(
+      { type: "item.started", item: { id: "ws_1", type: "web_search" } },
+      { type: "item.completed", item: { id: "ws_1", type: "web_search" } },
+      { type: "item.completed", item: { id: "ws_2", type: "web_fetch" } },
+      { type: "item.completed", item: { id: "m_1", type: "agent_message", text: "Done" } },
+    );
+    expect(codexWebRequests(codexOut)).toBe(2);
   });
   test.each([1, 11, 1000])("openai SSE in %i-character pieces", size => {
     const event = (delta: unknown, finish: string | null = null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;

@@ -99,10 +99,75 @@ const BlockBody: FC<BlockBodyProps> = ({ block }) => {
       {block.unmutateCall && <CallUnit callId={block.unmutateCall.id} call={block.unmutateCall} variant="pill" label="Un-mutate" cell={{ row: 0, col: block.probes.length + (block.scanCall ? 1 : 0) }} />}
       {block.unmutateFiles.map(file => file.edited === true ? <Button key={file.path} size="sm" intent="quiet" onClick={() => open("un-mutate", { section: "changes", file: file.path })}>{file.path} edited{file.added !== undefined ? ` +${file.added} −${file.removed}` : ""} · Changes</Button> : file.edited === false ? <span key={file.path}>{file.path} unchanged</span> : null)}
     </div>;
+    case "scout": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.scoutCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={call.id} cell={{ row: 0, col: idx }} tail={2} />)}
+        {block.scoutMergeCall && <CallUnit callId={block.scoutMergeCall.id} call={block.scoutMergeCall} variant="pill" label="AGENTS.md merge" cell={{ row: 0, col: block.scoutCalls.length }} tail={2} />}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-ink-2">
+        <span>{block.summary}</span>
+        {files.has("context/agents.md") && <Button size="sm" intent="quiet" onClick={() => openFilesPath("context/agents.md")}>AGENTS.md</Button>}
+      </div>
+    </div>;
+    case "memory": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.searchCall && <CallUnit callId={block.searchCall.id} call={block.searchCall} variant="pill" label="Memory search" cell={{ row: 0, col: 0 }} tail={2} />}
+        {block.checkCall && <CallUnit callId={block.checkCall.id} call={block.checkCall} variant="pill" label="Contradiction scan" cell={{ row: 0, col: block.searchCall ? 1 : 0 }} tail={2} />}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-ink-2">
+        <span>{block.summary}</span>
+        {files.has("memory-check.json") && <Button size="sm" intent="quiet" onClick={() => openFilesPath("memory-check.json")}>Memory check</Button>}
+      </div>
+    </div>;
+    case "loopback": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.loopbackCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={call.id} cell={{ row: 0, col: idx }} tail={2} />)}
+        {block.voteCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={call.id} cell={{ row: 0, col: block.loopbackCalls.length + idx }} tail={2} />)}
+      </div>
+      <p className="text-ink-2">{block.summary}</p>
+    </div>;
+    case "research": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.researchCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={call.id} cell={{ row: 0, col: idx }} tail={2} />)}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-ink-2">
+        <span>{block.summary}</span>
+        {Array.from(files.keys()).filter(path => path.endsWith("-web-research.md")).map(path => <Button key={path} size="sm" intent="quiet" onClick={() => openFilesPath(path)}>web-research.md</Button>)}
+      </div>
+      {block.layer !== undefined && <p className="text-ink-2">{block.layer === 1
+        ? "Layer 1 answers the questions in the research briefs."
+        : `Layer ${block.layer} re-reads the findings so far: it verifies weak claims, fills gaps and looks for contradicting sources.`}</p>}
+    </div>;
+    case "briefs": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.briefCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={call.id} cell={{ row: 0, col: idx }} tail={2} />)}
+      </div>
+      <p className="text-ink-2">{block.summary}. Each brief lists the questions that matter, its hypotheses and where to look; the web research answers them.</p>
+    </div>;
+    case "ratings": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.judgeCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={`Judge ${idx + 1}`} cell={{ row: 0, col: idx }} tail={2} />)}
+      </div>
+      <p className="text-ink-2">{block.summary}: what is well supported, what is contested or weak, the gaps, and what matters most. The report is written from the findings and these ratings.</p>
+    </div>;
     case "intent": return <div className="flex flex-wrap items-center gap-x-2 text-sm">
       <CallUnit callId="intent" call={block.call} variant="pill" label="Intent" tail={2} cell={{ row: 0, col: 0 }} />
+      {block.brainstormCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={`Round ${call.id.replace(/^brainstorm-/, "")}`} cell={{ row: 0, col: idx + 1 }} tail={2} />)}
       <span>{block.summary}</span>{block.followUps.map((text, index) => <span key={index} className="max-w-72 truncate" title={text}>Follow-up {index + 1}: {text.split("\n")[0]}</span>)}
       <a className="inline-flex h-6 items-center px-1 text-accent" href={runHref(runId, "intent")}>Read intent</a>
+    </div>;
+    case "propose": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.itemsCall && <CallUnit callId={block.itemsCall.id} call={block.itemsCall} variant="pill" label="Extract spec items" cell={{ row: 0, col: 0 }} tail={2} />}
+        {block.seedCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={`Seed ${idx + 1}`} cell={{ row: 0, col: (block.itemsCall ? 1 : 0) + idx }} tail={2} />)}
+        {block.mergeCall && <CallUnit callId={block.mergeCall.id} call={block.mergeCall} variant="pill" label="Merge 5S/5M/5L" cell={{ row: 0, col: (block.itemsCall ? 1 : 0) + block.seedCalls.length }} tail={2} />}
+        {block.judgeCall && <CallUnit callId={block.judgeCall.id} call={block.judgeCall} variant="pill" label="Taste judge" cell={{ row: 0, col: (block.itemsCall ? 1 : 0) + block.seedCalls.length + (block.mergeCall ? 1 : 0) }} tail={2} />}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-ink-2">
+        <span>{block.summary}</span>
+        {files.has("spec.md") && <a className="inline-flex h-6 items-center px-1 text-accent" href={runHref(runId, "spec")}>Spec plan</a>}
+        {files.has("proposals.md") && <Button size="sm" intent="quiet" onClick={() => openFilesPath("proposals.md")}>Review items</Button>}
+      </div>
     </div>;
     case "angles": return <div className="overflow-x-auto">
       <table className="w-full table-fixed text-sm"><thead className="bg-sunken text-left text-xs text-ink-2"><tr>
@@ -124,13 +189,36 @@ const BlockBody: FC<BlockBodyProps> = ({ block }) => {
         </> : "—"}</td>
       </tr>)}</tbody></table>
     </div>;
-    case "finish": return <div className="space-y-1">
-      <div className="flex flex-wrap items-center gap-1">{block.pills.map((pill, index) => pill.label === "spec.md" ? <span key={pill.label} className="px-2 font-mono text-xs">→ spec.md</span> : pill.calls.map((call, at) => <CallUnit key={call.id} callId={call.id} call={call} label={`${pill.label}${pill.calls.length > 1 ? ` ${at + 1}` : ""}${pill.gaps !== undefined ? ` · ${pill.gaps} gaps` : ""}`} variant="pill" cell={{ row: index, col: at }} tail={2} />))}</div>
-      <div className="flex gap-2 text-sm">{(["Spec", "Review", "Report"] as const).map(doc => {
-        const path = `${block.specPath?.replace(/spec\.md$/, "") ?? ""}${doc.toLowerCase()}.md`;
-        return files.has(path) && <Button key={doc} intent="quiet" size="sm" onClick={() => openFilesPath(path)}>{doc}</Button>;
-      })}</div>
-      {block.reopenedBy !== undefined && <p className="border-t pt-1 text-sm text-ink-2">Reopened by follow-up {block.reopenedBy}</p>}
+    case "finish": {
+      const folder = (block.specPath ?? block.reportPath)?.replace(/[^/]+$/, "") ?? "";
+      return <div className="space-y-1">
+        <div className="flex flex-wrap items-center gap-1">{block.pills.map((pill, index) => pill.label === "spec.md" || pill.label === "research-report.md" ? <span key={pill.label} className="px-2 font-mono text-xs">→ {pill.label}</span> : pill.calls.map((call, at) => <CallUnit key={call.id} callId={call.id} call={call} label={`${pill.label}${pill.calls.length > 1 ? ` ${at + 1}` : ""}${pill.gaps !== undefined ? ` · ${pill.gaps} gaps` : ""}`} variant="pill" cell={{ row: index, col: at }} tail={2} />))}</div>
+        <div className="flex gap-2 text-sm">
+          {block.reportPath && <a className="inline-flex h-6 items-center px-1 text-accent" href={runHref(runId, "spec")}>Read the research report</a>}
+          {(["Spec", "Review", "Report"] as const).map(doc => {
+            const path = `${folder}${doc.toLowerCase()}.md`;
+            return files.has(path) && <Button key={doc} intent="quiet" size="sm" onClick={() => openFilesPath(path)}>{doc === "Report" && block.reportPath ? "Run report" : doc}</Button>;
+          })}
+        </div>
+        {block.reopenedBy !== undefined && <p className="border-t pt-1 text-sm text-ink-2">Reopened by follow-up {block.reopenedBy}</p>}
+      </div>;
+    }
+    case "build": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.planCall && <CallUnit callId={block.planCall.id} call={block.planCall} variant="pill" label="Plan slices" cell={{ row: 0, col: 0 }} tail={2} />}
+        {block.sliceCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={call.id.replace(/^build-/, "")} cell={{ row: 0, col: (block.planCall ? 1 : 0) + idx }} tail={2} />)}
+        {block.fixCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label={call.id.replace(/^build-/, "")} cell={{ row: 0, col: (block.planCall ? 1 : 0) + block.sliceCalls.length + idx }} tail={2} />)}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 text-ink-2">
+        <span>{block.summary}</span>
+        {files.has("build.md") && <Button size="sm" intent="quiet" onClick={() => openFilesPath("build.md")}>Build report</Button>}
+      </div>
+    </div>;
+    case "curate": return <div className="space-y-1.5 text-sm">
+      <div className="flex flex-wrap items-center gap-1.5">
+        {block.curateCalls.map((call, idx) => <CallUnit key={call.id} callId={call.id} call={call} variant="pill" label="Preference curator" cell={{ row: 0, col: idx }} tail={2} />)}
+      </div>
+      <p className="text-ink-2">{block.summary}</p>
     </div>;
     case "other": return <div>
       {block.summary && <Notice tone="bad">{block.summary}</Notice>}

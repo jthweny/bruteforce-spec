@@ -327,7 +327,7 @@ export type UnmutateFile = {
 };
 
 export type FinishPill = {
-  label: "Drift" | "Compress" | "Coverage" | "Patch" | "Review" | "spec.md";
+  label: "Drift" | "Compress" | "Quick spec" | "Coverage" | "Patch" | "Review" | "spec.md" | "Research report" | "research-report.md";
   calls: readonly CallView[];
   /** Coverage gaps (lost items). */
   gaps: number | undefined;
@@ -348,17 +348,113 @@ type BlockBase = {
   summary: string;
 };
 
-export type SetupBlock = BlockBase & { kind: "setup"; probes: readonly ProbeLine[]; scanCall: CallView | undefined; unmutateCall: CallView | undefined; unmutateFiles: readonly UnmutateFile[] };
-export type IntentBlock = BlockBase & { kind: "intent"; call: CallView | undefined; questions: number; answered: "answered" | "skipped" | "waiting" | undefined; followUps: readonly string[] };
+export type SetupBlock = BlockBase & {
+  kind: "setup";
+  probes: readonly ProbeLine[];
+  scanCall: CallView | undefined;
+  unmutateCall: CallView | undefined;
+  unmutateFiles: readonly UnmutateFile[];
+};
+export type ScoutBlock = BlockBase & {
+  kind: "scout";
+  scoutCalls: readonly CallView[];
+  scoutMergeCall: CallView | undefined;
+};
+export type MemoryBlock = BlockBase & {
+  kind: "memory";
+  searchCall: CallView | undefined;
+  checkCall: CallView | undefined;
+  injectedCount: number | undefined;
+  suppressedCount: number | undefined;
+  contradictionsFound: number | undefined;
+};
+export type IntentBlock = BlockBase & {
+  kind: "intent";
+  call: CallView | undefined;
+  /** One call per brainstorm round after the first, in round order. */
+  brainstormCalls: readonly CallView[];
+  /** Rounds asked so far: 1 unless the run brainstormed. */
+  rounds: number;
+  questions: number;
+  answered: "answered" | "skipped" | "waiting" | undefined;
+  followUps: readonly string[];
+};
+export type ProposeBlock = BlockBase & {
+  kind: "propose";
+  seedCalls: readonly CallView[];
+  itemsCall: CallView | undefined;
+  mergeCall: CallView | undefined;
+  judgeCall: CallView | undefined;
+  approvedCount: number | undefined;
+  rejectedCount: number | undefined;
+  deferredCount: number | undefined;
+  shadowMatch: { matched: number; total: number } | undefined;
+};
 export type ApproachBlock = BlockBase & { kind: "approach"; approach: ApproachModel };
+export type LoopbackBlock = BlockBase & {
+  kind: "loopback";
+  loopbackCalls: readonly CallView[];
+  voteCalls: readonly CallView[];
+};
+export type ResearchBlock = BlockBase & {
+  kind: "research";
+  researchCalls: readonly CallView[];
+  /** The layer this block holds in a research-only run, where each layer is a block; undefined in the spec pipeline. */
+  layer: number | undefined;
+};
+/** A research-only run's blind seeds: one research brief each. */
+export type BriefsBlock = BlockBase & { kind: "briefs"; briefCalls: readonly CallView[] };
+/** A research-only run's judges, each rating the findings once. */
+export type RatingsBlock = BlockBase & { kind: "ratings"; judgeCalls: readonly CallView[] };
 export type AnglesBlock = BlockBase & { kind: "angles"; rows: readonly AngleRow[] };
 export type RoundBlock = BlockBase & { kind: "round"; round: RoundModel };
 export type RoundsEndedBlock = BlockBase & { kind: "rounds-ended"; reason: string };
-export type FinishBlock = BlockBase & { kind: "finish"; pass: number; pills: readonly FinishPill[]; reopenedBy: number | undefined; specPath: string | undefined };
+export type FinishBlock = BlockBase & {
+  kind: "finish";
+  pass: number;
+  pills: readonly FinishPill[];
+  reopenedBy: number | undefined;
+  specPath: string | undefined;
+  /** The pass's research-report.md, in a research-only run that has written it. */
+  reportPath: string | undefined;
+};
+export type BuildBlock = BlockBase & {
+  kind: "build";
+  planCall: CallView | undefined;
+  sliceCalls: readonly CallView[];
+  fixCalls: readonly CallView[];
+  mergedCount: number | undefined;
+  slicesTotal: number | undefined;
+  verified: boolean | undefined;
+  commit: string | undefined;
+  rolledBack: boolean | undefined;
+};
+export type CurateBlock = BlockBase & {
+  kind: "curate";
+  curateCalls: readonly CallView[];
+  reviewMode: "manual" | "auto" | undefined;
+  curatedOpsCount: number | undefined;
+};
 export type OtherBlock = BlockBase & { kind: "other"; unreadable: readonly UnreadableCall[] };
 
-export type Block = SetupBlock | IntentBlock | ApproachBlock | AnglesBlock | RoundBlock | RoundsEndedBlock | FinishBlock | OtherBlock;
-
+export type Block =
+  | SetupBlock
+  | ScoutBlock
+  | MemoryBlock
+  | IntentBlock
+  | ProposeBlock
+  | ApproachBlock
+  | BriefsBlock
+  | LoopbackBlock
+  | ResearchBlock
+  | RatingsBlock
+  | AnglesBlock
+  | RoundBlock
+  | RoundsEndedBlock
+  | FinishBlock
+  | BuildBlock
+  | CurateBlock
+  | OtherBlock;
 export type RailItem = {
   key: string;
   block: RailBlock;

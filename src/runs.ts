@@ -1,12 +1,15 @@
 import { readdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { RunSummary } from "./dashboard/api.ts";
-import { RunFolder } from "./store.ts";
+import { RunFolder, type RunStatus } from "./store.ts";
 
 /** One run's headline numbers; the status rule matches statusOf in run.ts (no live lock means a running run was stopped). */
 export async function runSummary(folder: RunFolder): Promise<RunSummary> {
-  const [state, pid] = await Promise.all([folder.loadState(), folder.lockHolder()]);
-  const status = pid ? "running" : state.status === "running" || state.status === "created" ? "stopped" : state.status;
+  const [state, pid, hasResearch] = await Promise.all([folder.loadState(), folder.lockHolder(), folder.exists("research-report.md")]);
+  const status: RunStatus = pid ? "running" : state.status === "running" || state.status === "created" ? "stopped" : state.status;
+  const needsMemoryReview = status === "completed"
+    && state.neverAgain?.asked === true
+    && (state.neverAgain.status === "pending" || state.neverAgain.status === "proposed");
   return {
     id: state.id, dir: folder.dir, shortName: state.shortName, createdAt: state.createdAt, status, stage: state.stage,
     round: state.round, calls: state.calls.started.length, maxCalls: state.settings.maxCalls, championVersion: state.championVersion,
@@ -14,8 +17,10 @@ export async function runSummary(folder: RunFolder): Promise<RunSummary> {
     backend: state.settings.backend ?? "omp", ...(state.settings.model ? { model: state.settings.model } : {}),
     activeMs: state.activeMs, ...(state.settings.timeLimit ? { timeLimit: state.settings.timeLimit } : {}),
     ...(state.lastDecision ? { lastDecision: state.lastDecision } : {}),
-    ...(state.error ? { error: state.error } : {}),
+    ...(state.pause ? { pause: state.pause } : {}),
     ...(pid ? { pid } : {}),
+    ...(needsMemoryReview ? { needsMemoryReview: true } : {}),
+    ...(hasResearch ? { researchReport: folder.file("research-report.md") } : {}),
   };
 }
 

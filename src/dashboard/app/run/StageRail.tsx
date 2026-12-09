@@ -28,6 +28,7 @@ const BAR_STATES: Record<MarkState, BarState> = {
   "done": "done",
   "completed": "done",
   "stopped": "done",
+  "paused": "wait",
   "interrupted": "done",
   "failed": "failed",
   "awaiting-answers": "wait",

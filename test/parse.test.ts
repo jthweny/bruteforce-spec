@@ -312,6 +312,24 @@ describe("approach and intent formats", () => {
     expect(() => parseResponse("intent", intent.replace("## Questions\nNone", `## Questions\n${questions}`))).toThrow(/five/);
   });
 
+  test("brainstorm questions keep their detail lines, indented or not, and a round may have nothing left to ask", () => {
+    const detailed = [
+      "## Questions",
+      "1. Who opens it first?",
+      "   - Why I'm asking: a team needs accounts.",
+      "2. Where does history live?",
+      "- Options: Local only | Synced",
+      "- My pick: Local only, because you said it is just for you.",
+    ].join("\n");
+    expect(parseResponse("intent", intent.replace("## Questions\nNone", detailed)).questions).toEqual([
+      "Who opens it first? - Why I'm asking: a team needs accounts.",
+      "Where does history live? - Options: Local only | Synced - My pick: Local only, because you said it is just for you.",
+    ]);
+    const round = "## Playback\nYou want a personal tracker you open daily.\n## Calls I made\nNone\n## Approaches\nNone\n## Questions\nNone. Ready to plan.";
+    expect(parseResponse("brainstorm", round).questions).toEqual([]);
+    expect(() => parseResponse("brainstorm", round.replace("You want a personal tracker you open daily.", "None"))).toThrow(/Playback/);
+  });
+
   test("normalizes nested challenger headings without modifying their text", () => {
     const nested = approach().replace(/^## /gm, "### ");
     const critic = `## The problem, restated
@@ -522,7 +540,58 @@ describe("final spec, coverage, patch and review", () => {
     expect(() => parseResponse("un-mutate", "## Done\nOk.\n## Extra\nNope.")).toThrow(/Expected headings/);
   });
 
+  test("web-research requires Questions investigated, Findings and Sources", () => {
+    const valid = `## Questions investigated\n- Does library X support streaming?\n## Findings\n- Yes, since v2.4 (https://example.com/docs).\n## Sources\n- https://example.com/docs — streaming docs`;
+    const parsed = parseResponse("web-research", valid);
+    expect(parsed.questions).toEqual(["Does library X support streaming?"]);
+    expect(parsed.findings).toContain("v2.4");
+    expect(parsed.sources).toEqual(["https://example.com/docs — streaming docs"]);
+    expect(() => parseResponse("web-research", valid.replace("## Sources", "## Links"))).toThrow(/Expected headings/);
+    expect(() => parseResponse("web-research", `## Questions investigated\nNone\n## Findings\nReal finding.\n## Sources\n- https://example.com`)).toThrow(/Question must contain/);
+  });
+
   test("duplicate JSON fields are not silently resolved", () => {
     expect(() => parseResponse("sort", verdict('{"notes":[],"notes":[]}'))).toThrow(/Duplicate JSON field/);
+  });
+
+  test("build-plan rejects multi-slice dependency cycles with FormatError while accepting DAGs", () => {
+    const makePlan = (slices: { id: string; dependsOn: string[] }[]) => [
+      "## Summary",
+      "Implement slices in dependency order.",
+      "## Slices",
+      JSON.stringify({
+        slices: slices.map(s => ({
+          id: s.id,
+          title: `Slice ${s.id}`,
+          files: [`src/${s.id}.ts`],
+          dependsOn: s.dependsOn,
+          instructions: `Implement ${s.id}.`,
+        })),
+      }),
+    ].join("\n");
+
+    const dag = makePlan([
+      { id: "a", dependsOn: [] },
+      { id: "b", dependsOn: ["a"] },
+      { id: "c", dependsOn: ["a"] },
+      { id: "d", dependsOn: ["b", "c"] },
+    ]);
+    expect(parseResponse("build-plan", dag).slices).toHaveLength(4);
+
+    const twoCycle = makePlan([
+      { id: "a", dependsOn: ["b"] },
+      { id: "b", dependsOn: ["a"] },
+    ]);
+    expect(() => parseResponse("build-plan", twoCycle)).toThrow(FormatError);
+    expect(() => parseResponse("build-plan", twoCycle)).toThrow(/dependency cycle/i);
+
+    const threeCycle = makePlan([
+      { id: "root", dependsOn: [] },
+      { id: "a", dependsOn: ["b"] },
+      { id: "b", dependsOn: ["c"] },
+      { id: "c", dependsOn: ["a"] },
+    ]);
+    expect(() => parseResponse("build-plan", threeCycle)).toThrow(FormatError);
+    expect(() => parseResponse("build-plan", threeCycle)).toThrow(/dependency cycle/i);
   });
 });

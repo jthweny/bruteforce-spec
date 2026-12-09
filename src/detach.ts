@@ -54,9 +54,12 @@ export type DetachedRun = { ok: true; run: string; log: string } | { ok: false; 
  * `args` are the command's own arguments; --detach and --json are handled here. `runFolder` is the
  * folder a `run` resumes, reported as running when the child is still waiting out a rate limit.
  */
-export async function startDetached(command: "new" | "run", args: string[], cwd: string, runFolder?: string): Promise<DetachedRun> {
-  // --json goes first: an idea after `--` takes every later argument as text.
-  const child = await detach([command, "--json", ...args.filter(arg => arg !== "--detach" && arg !== "--json")], cwd,
+export async function startDetached(command: "new" | "run" | "loop", args: string[], cwd: string, runFolder?: string): Promise<DetachedRun> {
+  // Transport flags must precede the idea's `--`: user text may literally be "--detach" or "--json".
+  const marker = args.indexOf("--");
+  const flags = marker === -1 ? args : args.slice(0, marker);
+  const operands = marker === -1 ? [] : args.slice(marker);
+  const child = await detach([command, "--json", ...flags.filter(arg => arg !== "--detach" && arg !== "--json"), ...operands], cwd,
     stdout => jsonEvents(stdout).some(event => typeof event.run === "string" || event.event === "failed"));
   const events = jsonEvents(child.stdout);
   // A resume names its folder up front; if it is still waiting out a rate limit, it is running all the same.

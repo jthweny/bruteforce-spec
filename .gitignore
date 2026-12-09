@@ -6,3 +6,6 @@ dist/
 .omp/
 .playwright-mcp/
 *.zip
+.env
+.env.*
+!.env.example

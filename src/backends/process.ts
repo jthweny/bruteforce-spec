@@ -4,6 +4,7 @@ import { access, mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { startAwakeTimeout } from "../clock.ts";
+import { withoutSiteMappingSecrets } from "../env.ts";
 import type { ModelOutput, ModelRequest } from "../contracts.ts";
 
 export async function exists(path: string): Promise<boolean> {
@@ -87,7 +88,7 @@ export async function execute(command: string[], cwd: string, env: NodeJS.Proces
   const stdout: Buffer[] = [], stderr: Buffer[] = [];
   let timedOut = false;
   let failure: Error | undefined;
-  const child = spawn(command[0]!, command.slice(1), { cwd, env, shell: false, detached: true, stdio: ["pipe", "pipe", "pipe"] });
+  const child = spawn(command[0]!, command.slice(1), { cwd, env: withoutSiteMappingSecrets(env), shell: false, detached: true, stdio: ["pipe", "pipe", "pipe"] });
   const timer = startAwakeTimeout(request.timeoutMs, () => {
     timedOut = true;
     if (child.pid) { try { process.kill(-child.pid, "SIGKILL"); } catch { } }

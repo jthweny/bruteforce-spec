@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import type { ModelBackend, ModelChunk, ModelOutput, ModelRequest, ModelStart, ModelStream } from "../contracts.ts";
 import { exists, validateTimeout } from "./process.ts";
 
-interface FixtureOptions { stderr?: string; exitCode?: number; delayMs?: number }
+interface FixtureOptions { stderr?: string; exitCode?: number; delayMs?: number; webRequests?: number }
 
 /** Splits text into about eight pieces, on code points so no piece ends in half a character. */
 function pieces(text: string, kind: ModelChunk["kind"]): ModelChunk[] {
@@ -35,7 +35,8 @@ export class FileModel implements ModelBackend {
     const options: FixtureOptions = await exists(optionsPath) ? JSON.parse(await readFile(optionsPath, "utf8")) : {};
     if (!options || typeof options !== "object" || (options.stderr !== undefined && typeof options.stderr !== "string")
       || (options.exitCode !== undefined && !Number.isInteger(options.exitCode))
-      || (options.delayMs !== undefined && (!Number.isSafeInteger(options.delayMs) || options.delayMs < 0))) throw new Error("Invalid model fixture sidecar");
+      || (options.delayMs !== undefined && (!Number.isSafeInteger(options.delayMs) || options.delayMs < 0))
+      || (options.webRequests !== undefined && (!Number.isSafeInteger(options.webRequests) || options.webRequests < 0))) throw new Error("Invalid model fixture sidecar");
     await onStart?.(["file-model", path], this.directory);
     const delayMs = options.delayMs ?? 0;
     const timedOut = delayMs >= request.timeoutMs;
@@ -52,7 +53,8 @@ export class FileModel implements ModelBackend {
       }
     }
     if (end > Date.now() - started) await sleep(end - (Date.now() - started));
+    const webRequests = options.webRequests ?? (request.minWebRequests ? request.minWebRequests : undefined);
     return { text: timedOut ? "" : await readFile(path, "utf8"), stderr: options.stderr ?? "", command: ["file-model", path],
-      exitCode: timedOut ? 124 : options.exitCode ?? 0, timedOut };
+      exitCode: timedOut ? 124 : options.exitCode ?? 0, timedOut, ...(webRequests !== undefined ? { webRequests } : {}) };
   }
 }

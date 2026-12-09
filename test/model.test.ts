@@ -4,7 +4,10 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FileModel } from "../src/backends/file.ts";
+import { backendDefaultModel } from "../src/backends/index.ts";
+import { listBackendModels } from "../src/backends/models.ts";
 import { OmpModel } from "../src/backends/omp.ts";
+import { OpenAIModel } from "../src/backends/openai.ts";
 import { ClaudeModel } from "../src/backends/claude.ts";
 import { CodexModel } from "../src/backends/codex.ts";
 import { isPublicAddress, networkUrl } from "../src/web-tools.ts";
@@ -80,6 +83,30 @@ describe("OmpModel", () => {
     expect(result.exitCode).toBe(124); expect(result.timedOut).toBe(true);
     expect((await new OmpModel("/missing/fakeomp").callModel(request())).exitCode).toBe(127);
   });
+  test("in-stream error forces non-zero exitCode and timeout discards stale earlier turns", async () => {
+    const dir = await temp();
+    const errExe = join(dir, "omp-in-stream-err");
+    await writeFile(
+      errExe,
+      `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "error", errorMessage: "429 Too Many Requests", content: [] } })}'\nexit 0\n`,
+      { mode: 0o755 },
+    );
+    const errOut = await new OmpModel(errExe, dir).callModel(request());
+    expect(errOut.exitCode).toBe(1);
+    expect(errOut.text).toBe("");
+    expect(errOut.stderr).toContain("429 Too Many Requests");
+
+    const staleExe = join(dir, "omp-stale-timeout");
+    await writeFile(
+      staleExe,
+      `#!/bin/sh\nprintf '%s\\n' '${JSON.stringify({ type: "message_end", message: { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "stale earlier turn" }] } })}'\nsleep 10\n`,
+      { mode: 0o755 },
+    );
+    const timedOut = await new OmpModel(staleExe, dir).callModel(request({ timeoutMs: 80 }));
+    expect(timedOut.timedOut).toBe(true);
+    expect(timedOut.exitCode).toBe(124);
+    expect(timedOut.text).toBe("");
+  });
 });
 describe("the default model a run saves at its start", () => {
   test("omp: modelRoles.default without a thinking suffix; a bedrock-style :0 is part of the id", async () => {
@@ -103,6 +130,20 @@ describe("the default model a run saves at its start", () => {
     expect(await new CodexModel("codex", { CODEX_HOME: dir }).defaultModel()).toBe("gpt-5.6-sol");
     await writeFile(join(dir, "config.toml"), '[profiles.fast]\nmodel = "gpt-mini"\n');
     expect(await new CodexModel("codex", { CODEX_HOME: dir }).defaultModel()).toBeUndefined();
+  });
+  test("OpenAI: BRUTEFORCE_SPEC_OPENAI_MODEL via OpenAIModel.defaultModel(), backendDefaultModel, and listBackendModels", async () => {
+    expect(await new OpenAIModel({ baseUrl: "https://example.invalid/v1", model: "  gpt-5.4-custom  " }).defaultModel()).toBe("gpt-5.4-custom");
+    expect(await new OpenAIModel({ baseUrl: "https://example.invalid/v1", model: "   " }).defaultModel()).toBeUndefined();
+    expect(await new OpenAIModel({ baseUrl: "https://example.invalid/v1" }).defaultModel()).toBeUndefined();
+
+    const openaiEnv: NodeJS.ProcessEnv = {
+      BRUTEFORCE_SPEC_OPENAI_BASE_URL: "https://example.invalid/v1",
+      BRUTEFORCE_SPEC_OPENAI_MODEL: "gpt-5.4-custom",
+    };
+    expect(await backendDefaultModel("openai", openaiEnv)).toBe("gpt-5.4-custom");
+    const catalog = await listBackendModels("openai", openaiEnv);
+    expect(catalog.defaultModel).toBe("gpt-5.4-custom");
+    expect(catalog.models.some(m => m.id === "gpt-5.4-custom" && m.detail === "BRUTEFORCE_SPEC_OPENAI_MODEL")).toBe(true);
   });
 });
 describe("FileModel", () => {

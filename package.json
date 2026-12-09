@@ -1,12 +1,12 @@
 {
-  "name": "bruteforce-spec",
+  "name": "bruteforce-loop",
   "version": "0.2.0",
-  "description": "Turn a rough idea into a build spec through many isolated, blind-judged model calls. Works with omp, Claude Code, Codex, OpenCode, Cursor, Gemini CLI, OpenClaw and any MCP client.",
-  "keywords": ["spec", "planning", "mcp", "agent-skills", "claude-code", "codex", "omp", "opencode", "cursor", "gemini-cli", "openclaw"],
+  "description": "Turn a rough idea into a build spec and verified worktree loop through isolated, blind-judged model calls. Works with omp, Claude Code, Codex, OpenCode, Cursor, Gemini CLI, OpenClaw and any MCP client.",
+  "keywords": ["spec", "loop", "planning", "mcp", "agent-skills", "claude-code", "codex", "omp", "opencode", "cursor", "gemini-cli", "openclaw"],
   "license": "MIT",
   "type": "module",
   "bin": {
-    "bruteforce-spec": "dist/cli.js"
+    "bruteforce-loop": "dist/cli.js"
   },
   "files": ["dist", "src", "adapters", "skills", "README.md"],
   "scripts": {
@@ -15,7 +15,7 @@
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "verify:dashboard": "bun scripts/verify-dashboard-theme.ts",
-    "bruteforce-spec": "bun src/cli.ts"
+    "bruteforce-loop": "bun src/cli.ts"
   },
   "engines": {
     "node": ">=22"
@@ -37,6 +37,7 @@
     "clsx": "^2.1.1",
     "diff": "^9.0.0",
     "playwright-core": "^1.65.1",
+    "parse5": "^8.0.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-markdown": "^10.1.0",

@@ -8,6 +8,7 @@ import { Disclosure } from "../../ui/Disclosure.tsx";
 import { hidePopover, Popover } from "../../ui/Popover.tsx";
 import { StatusMark } from "../../ui/StatusMark.tsx";
 import { button } from "../../ui/styles.ts";
+import { ResumeOptions } from "./ResumeOptions.tsx";
 import { SteerFields } from "./SteerPopover.tsx";
 
 type StopButtonProps = {
@@ -72,7 +73,10 @@ export const StopButton: FC<StopButtonProps> = ({ stop, stopping, requestedAt, r
       <form onSubmit={confirm} className="space-y-3">
         <p className="text-base text-ink">Running calls finish and are saved, then the run exits.</p>
         <Disclosure title="Stop, then continue with…">
-          <SteerFields form={form} disabled={pending} roundsPlaceholder="none" />
+          <div className="space-y-3">
+            <ResumeOptions form={form} />
+            <SteerFields form={form} disabled={pending} roundsPlaceholder="none" />
+          </div>
         </Disclosure>
         <div className="flex flex-wrap items-center gap-2">
           <Button type="submit" intent="primary" disabled={pending}>

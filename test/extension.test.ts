@@ -45,7 +45,7 @@ function fixture(hasUI = true) {
       statusCalls.push({ run, cwd, signal });
       return state.query ? state.query() : state.status;
     },
-    async readIntent() { return state.intent; },
+    async readReview() { return state.intent; },
   };
   const ctx = {
     cwd: "/tmp/user project",

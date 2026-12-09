@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://bruteforce-loop.local/schemas/site-mapping-write-confirmation.schema.json",
+  "title": "Site-mapping write-scope confirmation",
+  "description": "A distinct write-scope approval bound to the complete proposal and policy digests. Runtime binding and time checks are authoritative.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "kind", "decision", "policyId", "proposalDigest", "policyDigest", "confirmedAt", "nonce", "signature"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "const": "write-scope-confirmation" },
+    "decision": { "const": "approve-write-scopes" },
+    "policyId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,63}$"
+    },
+    "proposalDigest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "policyDigest": {
+      "type": "string",
+      "pattern": "^sha256:[0-9a-f]{64}$"
+    },
+    "confirmedAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "nonce": { "type": "string", "pattern": "^[A-Za-z0-9_-]{22}$" },
+    "signature": { "type": "string", "pattern": "^hmac-sha256:[0-9a-f]{64}$" }
+  }
+}

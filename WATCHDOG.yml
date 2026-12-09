@@ -1,0 +1,9 @@
+advisors:
+  - name: techniques
+    model: morph/morph-dsv41flash-1017
+    tools:
+      - web_search
+    instructions: |2-
+      inject techniques about the  
+      task into the context  
+      from web search.

@@ -85,7 +85,7 @@ describe("keeping a run going", () => {
     await expect(recordFollowUp(folder, structuredClone(outcome.state), keep({ text: "  " }))).rejects.toThrow(/needs feedback text, more rounds/);
     const waiting = structuredClone(outcome.state);
     waiting.status = "awaiting-answers";
-    await expect(recordFollowUp(folder, waiting, keep({ text: "more" }))).rejects.toThrow(/waiting for answers/);
+    await expect(recordFollowUp(folder, waiting, keep({ text: "more" }))).rejects.toThrow(/waiting for your decisions/);
   });
 
   test("a finishing call that failed on its format is asked again when the run is resumed", async () => {

@@ -54,7 +54,7 @@ async function place(from: string, to: string): Promise<string> {
   return `copied ${from} to ${to}`;
 }
 
-/** Adds or replaces mcpServers["bruteforce-spec"] in a JSON config file (Cursor, omp). */
+/** Adds or replaces mcpServers["bruteforce-loop"] in a JSON config file (Cursor, omp). */
 async function mergeJson(file: string, entry: Record<string, unknown>): Promise<string> {
   let config: Record<string, unknown> = {};
   if (existsSync(file)) {
@@ -62,8 +62,9 @@ async function mergeJson(file: string, entry: Record<string, unknown>): Promise<
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error(`${file} is not a JSON object.`);
     config = Object.fromEntries(Object.entries(parsed));
   }
-  const servers = config.mcpServers && typeof config.mcpServers === "object" ? config.mcpServers : {};
-  config.mcpServers = { ...servers, "bruteforce-spec": entry };
+  const servers = config.mcpServers && typeof config.mcpServers === "object" ? config.mcpServers as Record<string, unknown> : {};
+  delete servers["bruteforce-spec"];
+  config.mcpServers = { ...servers, "bruteforce-loop": entry };
   await mkdir(dirname(file), { recursive: true });
   await writeFile(file, `${JSON.stringify(config, null, 2)}\n`);
   return `registered the MCP server in ${file}`;
@@ -87,34 +88,31 @@ async function viaCli(context: InstallContext, agent: Agent, remove: string[], a
 export async function install(agent: Agent, context: InstallContext): Promise<string[]> {
   const { home, server } = context;
   const [command, ...args] = server;
-  const skill = "skills/bruteforce-spec/SKILL.md";
-  const shared = join(home, ".agents/skills/bruteforce-spec/SKILL.md");
+  const skill = "skills/bruteforce-loop/SKILL.md";
+  const shared = join(home, ".agents/skills/bruteforce-loop/SKILL.md");
   switch (agent) {
     case "omp": {
-      const loader = join(home, ".omp/agent/extensions/bruteforce-spec.ts");
+      const loader = join(home, ".omp/agent/extensions/bruteforce-loop.ts");
       await mkdir(dirname(loader), { recursive: true });
       await writeFile(loader, `export { default } from ${JSON.stringify(join(ROOT, "src/extension.ts"))};\n`);
-      return [`wrote the /spec extension loader ${loader}`, await place(skill, join(home, ".claude/skills/bruteforce-spec/SKILL.md")),
+      return [`wrote the /spec extension loader ${loader}`, await place(skill, join(home, ".claude/skills/bruteforce-loop/SKILL.md")),
         await mergeJson(join(home, ".omp/agent/mcp.json"), { type: "stdio", command, args })];
     }
     case "claude":
-      return [await place("adapters/claude/commands/spec.md", join(home, ".claude/commands/spec.md")), await place(skill, join(home, ".claude/skills/bruteforce-spec/SKILL.md")),
-        await viaCli(context, agent, ["mcp", "remove", "--scope", "user", "bruteforce-spec"], ["mcp", "add", "--scope", "user", "bruteforce-spec", "--", ...server])];
+      return [await place("adapters/claude/commands/spec.md", join(home, ".claude/commands/spec.md")), await place(skill, join(home, ".claude/skills/bruteforce-loop/SKILL.md")),
+        await viaCli(context, agent, ["mcp", "remove", "--scope", "user", "bruteforce-loop"], ["mcp", "add", "--scope", "user", "bruteforce-loop", "--", ...server])];
     case "codex":
-      // Codex dropped custom prompt files; its skill is the command (`$bruteforce-spec` or /skills).
-      return [await place(skill, shared), await viaCli(context, agent, ["mcp", "remove", "bruteforce-spec"], ["mcp", "add", "bruteforce-spec", "--", ...server])];
+      return [await place(skill, shared), await viaCli(context, agent, ["mcp", "remove", "bruteforce-loop"], ["mcp", "add", "bruteforce-loop", "--", ...server])];
     case "opencode":
       return [await place("adapters/opencode/commands/spec.md", join(home, ".config/opencode/commands/spec.md")), await place(skill, shared),
-        await viaCli(context, agent, ["mcp", "remove", "bruteforce-spec", "--global"], ["mcp", "add", "bruteforce-spec", "--global", "--", ...server])];
+        await viaCli(context, agent, ["mcp", "remove", "bruteforce-loop", "--global"], ["mcp", "add", "bruteforce-loop", "--global", "--", ...server])];
     case "cursor":
-      // Cursor documents commands only per project (.cursor/commands); its skills work as /bruteforce-spec everywhere.
       return [await place(skill, shared), await mergeJson(join(home, ".cursor/mcp.json"), { type: "stdio", command, args })];
     case "gemini":
       return [await place("adapters/gemini/commands/spec.toml", join(home, ".gemini/commands/spec.toml")), await place(skill, shared),
-        await viaCli(context, agent, ["mcp", "remove", "-s", "user", "bruteforce-spec"], ["mcp", "add", "-s", "user", "bruteforce-spec", ...server])];
+        await viaCli(context, agent, ["mcp", "remove", "-s", "user", "bruteforce-loop"], ["mcp", "add", "-s", "user", "bruteforce-loop", ...server])];
     case "openclaw":
-      // OpenClaw turns skills into /name commands; ~/.openclaw/skills is its shared skill folder.
-      return [await place(skill, join(home, ".openclaw/skills/bruteforce-spec/SKILL.md")),
-        await viaCli(context, agent, [], ["mcp", "set", "bruteforce-spec", JSON.stringify({ command, args })])];
+      return [await place(skill, join(home, ".openclaw/skills/bruteforce-loop/SKILL.md")),
+        await viaCli(context, agent, [], ["mcp", "set", "bruteforce-loop", JSON.stringify({ command, args })])];
   }
 }

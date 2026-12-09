@@ -34,7 +34,7 @@ export function resolveBackend(settings: Settings, env: NodeJS.ProcessEnv = proc
 export function createBackend(name: BackendName, env: NodeJS.ProcessEnv = process.env): ModelBackend {
   if (env.BRUTEFORCE_SPEC_FAKE_MODEL) return new FileModel(env.BRUTEFORCE_SPEC_FAKE_MODEL);
   switch (name) {
-    case "omp": return new OmpModel(backendExecutable("omp", env));
+    case "omp": return new OmpModel(backendExecutable("omp", env), undefined, env);
     case "claude": return new ClaudeModel(backendExecutable("claude", env), env);
     case "codex": return new CodexModel(backendExecutable("codex", env), env);
     case "openai": return new OpenAIModel(openaiConfig(env));

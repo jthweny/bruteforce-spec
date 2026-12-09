@@ -10,7 +10,7 @@ import { useStoredDraft } from "../../hooks/useStoredDraft.ts";
 import { cn } from "../../lib/cn.ts";
 import { formatAgo } from "../../lib/format.ts";
 import { composeAnswers } from "../../lib/parse/answers.ts";
-import { parseIntent } from "../../lib/parse/intentDoc.ts";
+import { parseIntent, type BrainstormRound } from "../../lib/parse/intentDoc.ts";
 import type { SetupBlock, UnmutateFile } from "../../lib/parse/types.ts";
 import { ActionMessage } from "../../ui/ActionMessage.tsx";
 import { Button } from "../../ui/Button.tsx";
@@ -18,7 +18,9 @@ import { CopyButton } from "../../ui/CopyButton.tsx";
 import { Markdown } from "../../ui/Markdown.tsx";
 import { Notice } from "../../ui/Notice.tsx";
 import { StatusMark } from "../../ui/StatusMark.tsx";
-import { barLine, help, input, panel } from "../../ui/styles.ts";
+import { barLine, help, input, panel, tag } from "../../ui/styles.ts";
+import { MemoryContradictionCard } from "./MemoryContradictionCard.tsx";
+import { ProposalDeck } from "./ProposalDeck.tsx";
 
 type AnswerDraft = {
   /** One answer per question, by index. */
@@ -47,17 +49,31 @@ const EXIT_MS = 220;
 
 /**
  * The answer pause above every tab: one box per intent question, "Anything else", the rest of intent.md beside them,
- * drafts in localStorage, and one composed string sent through the re-entry guard. When the run stops waiting
- * because it was answered elsewhere while a draft exists, the card becomes one line.
+ * drafts in localStorage, and one composed string sent through the re-entry guard. A brainstorm run gets the
+ * brainstorm card instead (latest round, option chips, Start planning or Chat more about this at the end).
+ * When the run stops waiting because it was answered elsewhere while a draft exists, the card becomes one line.
  * The card rises and fades in when the run starts waiting, and fades out showing what it last showed.
  */
 export const AnswerCard: FC = () => {
   const { runId, detail } = useRunData();
   const status = detail.summary.status;
   const waiting = status === "awaiting-answers";
-  const { answer } = useRunActions(runId, status);
-
   const intent = useMemo(() => (detail.intent === undefined ? undefined : parseIntent(detail.intent)), [detail.intent]);
+  const stage = detail.summary.stage;
+  const pass = detail.state.pass ?? 1;
+  /* Key the answer guard by stage, brainstorm round, and pass so a later pause is never blocked by an earlier answer. */
+  const roundsAsked = intent?.rounds.length ?? 0;
+  const { answer } = useRunActions(runId, status, `${stage}:${roundsAsked}:${pass}`);
+  const resetAnswer = answer.reset;
+  /* Clear stale "done"/error state whenever the pause ends or a new stage, pass, or brainstorm round begins. */
+  useEffect(() => {
+    if (!waiting) {
+      resetAnswer();
+    }
+  }, [resetAnswer, waiting]);
+  useEffect(() => {
+    resetAnswer();
+  }, [resetAnswer, stage, pass, roundsAsked]);
   const questions = useMemo(() => (intent?.hasQuestions ? intent.questions : []), [intent]);
   const questionsNone = intent?.questionsNone ?? false;
   const draftKey = `bruteforce-spec:answers:${runId}:${hashQuestions(questions.map(question => question.text))}`;
@@ -74,20 +90,38 @@ export const AnswerCard: FC = () => {
   }, [answer.state.status, clearDraft]);
 
   const sending = answer.state.status === "pending" || answer.state.status === "done";
+  const { settings } = detail.state;
+  const brainstorm = settings.brainstorm === true && settings.noAsk !== true && settings.propose !== true && detail.summary.stage === "intent";
   const card = waiting ? (
-    <WaitingCard
-      intentText={detail.intent}
-      intent={intent}
-      questions={questions}
-      questionsNone={questionsNone}
-      answers={answers}
-      extra={draft.extra}
-      filled={filled}
-      composed={composed}
-      setDraft={setDraft}
-      clearDraft={clearDraft}
-      answer={answer}
-    />
+    detail.summary.stage === "memory" && detail.memoryCheck ? (
+      <MemoryContradictionCard memoryCheck={detail.memoryCheck} answer={answer} />
+    ) : stage === "propose" && detail.proposals ? (
+      <ProposalDeck runId={runId} proposals={detail.proposals} answer={answer} />
+    ) : brainstorm ? (
+      <BrainstormCard
+        intent={intent}
+        questions={questions}
+        answers={answers}
+        extra={draft.extra}
+        composed={composed}
+        setDraft={setDraft}
+        answer={answer}
+      />
+    ) : (
+      <WaitingCard
+        intentText={detail.intent}
+        intent={intent}
+        questions={questions}
+        questionsNone={questionsNone}
+        answers={answers}
+        extra={draft.extra}
+        filled={filled}
+        composed={composed}
+        setDraft={setDraft}
+        clearDraft={clearDraft}
+        answer={answer}
+      />
+    )
   ) : null;
   const { mounted, phase } = usePresence(waiting, EXIT_MS);
   const lastCard = useRef<ReactElement | null>(card);
@@ -199,22 +233,7 @@ const WaitingCard: FC<WaitingCardProps> = ({ intentText, intent, questions, ques
   const togglePreview = useCallback(() => {
     setPreview(current => !current);
   }, []);
-  const onAnswer = useCallback((event: ChangeEvent<HTMLTextAreaElement>) => {
-    const index = Number(event.currentTarget.dataset.index);
-    const { value } = event.currentTarget;
-    setDraft(previous => {
-      const next = [...previous.answers];
-      while (next.length < index) {
-        next.push("");
-      }
-      next[index] = value;
-      return { ...previous, answers: next };
-    });
-  }, [setDraft]);
-  const onExtra = useCallback((event: ChangeEvent<HTMLTextAreaElement>) => {
-    const { value } = event.currentTarget;
-    setDraft(previous => ({ ...previous, extra: value }));
-  }, [setDraft]);
+  const { onAnswer, onExtra } = useDraftBoxes(setDraft);
 
   const intentFile = files.get("intent.md");
   const waited = intentFile ? formatAgo(now - intentFile.mtimeMs) : undefined;
@@ -311,17 +330,219 @@ const WaitingCard: FC<WaitingCardProps> = ({ intentText, intent, questions, ques
   );
 };
 
+/** Typing into a question box or the Anything else box updates the stored draft. */
+const useDraftBoxes = (setDraft: (next: (previous: AnswerDraft) => AnswerDraft) => void) => {
+  const onAnswer = useCallback((event: ChangeEvent<HTMLTextAreaElement>) => {
+    const index = Number(event.currentTarget.dataset.index);
+    const { value } = event.currentTarget;
+    setDraft(previous => {
+      const next = [...previous.answers];
+      while (next.length < index) {
+        next.push("");
+      }
+      next[index] = value;
+      return { ...previous, answers: next };
+    });
+  }, [setDraft]);
+  const onExtra = useCallback((event: ChangeEvent<HTMLTextAreaElement>) => {
+    const { value } = event.currentTarget;
+    setDraft(previous => ({ ...previous, extra: value }));
+  }, [setDraft]);
+  return { onAnswer, onExtra };
+};
+
+type BrainstormCardProps = {
+  intent: Intent | undefined;
+  questions: Intent["questions"];
+  answers: string[];
+  extra: string;
+  composed: string;
+  setDraft: (next: (previous: AnswerDraft) => AnswerDraft) => void;
+  answer: ReturnType<typeof useRunActions>["answer"];
+};
+
+/**
+ * The brainstorm pause: the model's latest playback and approaches, its questions with option chips, Anything else,
+ * and at the very end Start planning or Chat more about this. The first reading and earlier rounds sit beside it.
+ */
+const BrainstormCard: FC<BrainstormCardProps> = ({ intent, questions, answers, extra, composed, setDraft, answer }) => {
+  const formId = useId();
+  const titleId = useId();
+  const { files } = useRunData();
+  const now = useClock();
+  const firstBoxRef = useRef<HTMLTextAreaElement>(null);
+  const [chatting, setChatting] = useState(false);
+  const busy = answer.pending;
+  const rounds = intent?.rounds ?? [];
+  const latest = rounds.at(-1);
+  const { onAnswer, onExtra } = useDraftBoxes(setDraft);
+
+  /* Focus lands in the first box when the waiting run opens, never out of a text field, the drawer or a popover. */
+  useEffect(() => {
+    if (focusIsFree(document.activeElement)) {
+      firstBoxRef.current?.focus();
+    }
+  }, []);
+
+  const send = useCallback((chatMore: boolean) => {
+    if (busy) {
+      return;
+    }
+    setChatting(chatMore);
+    answer.run(composed, chatMore);
+  }, [answer, busy, composed]);
+  const startPlanning = useCallback((event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    send(false);
+  }, [send]);
+  const planOnModEnter = useCallback((event: KeyboardEvent<HTMLFormElement>) => {
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter" && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      if (!event.repeat) {
+        send(false);
+      }
+    }
+  }, [send]);
+  const chatMore = useCallback(() => {
+    send(true);
+  }, [send]);
+  const pickOption = useCallback((index: number, option: string) => {
+    const options = questions[index]?.options ?? [];
+    setDraft(previous => {
+      const next = [...previous.answers];
+      while (next.length <= index) {
+        next.push("");
+      }
+      const current = next[index] ?? "";
+      next[index] = !current.trim() || options.includes(current.trim()) ? option : `${current}\n${option}`;
+      return { ...previous, answers: next };
+    });
+  }, [questions, setDraft]);
+
+  const intentFile = files.get("intent.md");
+  const waited = intentFile ? formatAgo(now - intentFile.mtimeMs) : undefined;
+  const understanding = intent ? understandingOf(intent) : "";
+
+  return (
+    <section aria-labelledby={titleId} className={panel({ class: "my-6 border-t-2 border-t-wait p-3" })}>
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <h2 id={titleId} className="flex items-center gap-2 font-heading text-md tracking-heading text-ink">
+          <StatusMark state="awaiting-answers" />
+          Brainstorm · round {latest?.n ?? 1}
+        </h2>
+        <p className="text-sm text-ink-2">
+          {`${questions.length} ${questions.length === 1 ? "question" : "questions"} · `}
+          {waited === undefined ? null : waited === "just now" ? "just now" : `waiting ${waited}`}
+        </p>
+      </div>
+      <UnmutateLine />
+      <ActionMessage state={answer.state} className="mt-2" />
+      <div className="mt-3 grid gap-6 lg:grid-cols-[55fr_45fr]">
+        <form id={formId} onSubmit={startPlanning} onKeyDown={planOnModEnter} className="min-w-0 space-y-4">
+          {latest?.discussion ? (
+            <div className="space-y-1">
+              <h3 className="text-sm font-medium text-ink">What I understand now</h3>
+              <div className="rounded-control border border-line bg-sunken/40 p-2.5">
+                <Markdown text={latest.discussion} density="compact" />
+              </div>
+            </div>
+          ) : null}
+          {questions.length > 0 ? (
+            <ol className="space-y-4">
+              {questions.map((question, index) => (
+                <QuestionBox
+                  key={index}
+                  index={index}
+                  text={question.text}
+                  explanation={question.explanation}
+                  options={question.options}
+                  pick={question.pick}
+                  onPick={pickOption}
+                  value={answers[index] ?? ""}
+                  disabled={busy}
+                  onChange={onAnswer}
+                  boxRef={index === 0 ? firstBoxRef : undefined}
+                />
+              ))}
+            </ol>
+          ) : (
+            <p className={help()}>Nothing left I need to ask. Start planning, or chat more if you want to talk anything through.</p>
+          )}
+          <ExtraBox
+            label="Anything else to talk through"
+            hint="Corrections, new ideas, or what to explore next"
+            value={extra}
+            disabled={busy}
+            onChange={onExtra}
+            boxRef={questions.length === 0 ? firstBoxRef : undefined}
+          />
+          <div className="space-y-1.5 border-t border-line pt-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <Button type="submit" intent="primary" disabled={busy} title="⌘↵" aria-keyshortcuts="Meta+Enter Control+Enter">
+                {busy && !chatting ? "Starting" : "Start planning ⌘↵"}
+              </Button>
+              <Button intent="secondary" onClick={chatMore} disabled={busy}>
+                {busy && chatting ? "Asking for the next batch" : "Chat more about this"}
+              </Button>
+            </div>
+            <p className={help()}>Unanswered questions keep the model's assumption. You can start planning after any batch.</p>
+          </div>
+        </form>
+        <aside aria-label="intent.md" className="max-h-[70vh] min-w-0 space-y-4 overflow-y-auto">
+          {understanding ? <Markdown text={understanding} density="compact" /> : <Notice>intent.md is not in the run folder yet.</Notice>}
+          {rounds.length > 1 ? (
+            <div className="space-y-2">
+              <h3 className="text-sm font-medium text-ink">Earlier rounds</h3>
+              {rounds.slice(0, -1).map(round => (
+                <details key={round.n} className="rounded-control border border-line px-2.5 py-1.5">
+                  <summary className="cursor-pointer text-sm text-ink-2">
+                    Round {round.n} · {round.questions.length} {round.questions.length === 1 ? "question" : "questions"}
+                  </summary>
+                  <div className="mt-1.5">
+                    <Markdown text={roundMarkdown(round)} density="compact" />
+                  </div>
+                </details>
+              ))}
+            </div>
+          ) : null}
+        </aside>
+      </div>
+    </section>
+  );
+};
+
+/** What the intent step first understood: the sections before its Questions. */
+const understandingOf = (intent: Intent): string => {
+  const end = intent.sections.findIndex(section => section.heading.toLowerCase() === "questions");
+  return (end === -1 ? intent.sections : intent.sections.slice(0, end))
+    .map(section => `${"#".repeat(section.level)} ${section.heading}\n\n${section.body}`)
+    .join("\n\n");
+};
+
+/** An earlier round as markdown: what the model said, its questions, and your reply. */
+const roundMarkdown = (round: BrainstormRound): string => {
+  const questions = round.questions.map((question, index) => `${index + 1}. ${question.text}`).join("\n");
+  return [round.discussion, questions ? `### Questions\n\n${questions}` : "", round.reply ? `### Your reply\n\n${round.reply}` : ""]
+    .filter(Boolean)
+    .join("\n\n");
+};
+
 type QuestionBoxProps = {
   index: number;
   text: string;
   explanation: string;
+  /** Concrete choices; clicking one fills the answer box. */
+  options?: readonly string[];
+  /** The model's recommendation and reason; its option chip is marked "My pick". */
+  pick?: string | undefined;
+  onPick?: (index: number, option: string) => void;
   value: string;
   disabled: boolean;
   onChange: (event: ChangeEvent<HTMLTextAreaElement>) => void;
   boxRef: React.Ref<HTMLTextAreaElement> | undefined;
 };
 
-const QuestionBox: FC<QuestionBoxProps> = ({ index, text, explanation, value, disabled, onChange, boxRef }) => {
+const QuestionBox: FC<QuestionBoxProps> = ({ index, text, explanation, options = [], pick, onPick, value, disabled, onChange, boxRef }) => {
   const id = useId();
   return (
     <li className="space-y-1">
@@ -334,6 +555,22 @@ const QuestionBox: FC<QuestionBoxProps> = ({ index, text, explanation, value, di
           {explanation}
         </p>
       ) : null}
+      {options.length > 0 && onPick ? (
+        <div role="group" aria-label={`Options for question ${index + 1}`} className="flex flex-wrap items-center gap-1.5">
+          {options.map(option => (
+            <OptionChip
+              key={option}
+              index={index}
+              option={option}
+              chosen={value.trim() === option}
+              recommended={pick !== undefined && pick.toLowerCase().startsWith(option.toLowerCase())}
+              disabled={disabled}
+              onPick={onPick}
+            />
+          ))}
+        </div>
+      ) : null}
+      {pick ? <p className={help({ class: "text-xs" })}>My pick: {pick}</p> : null}
       <textarea
         ref={boxRef}
         id={id}
@@ -345,6 +582,36 @@ const QuestionBox: FC<QuestionBoxProps> = ({ index, text, explanation, value, di
         className={input({ kind: "area" })}
       />
     </li>
+  );
+};
+
+type OptionChipProps = {
+  index: number;
+  option: string;
+  chosen: boolean;
+  recommended: boolean;
+  disabled: boolean;
+  onPick: (index: number, option: string) => void;
+};
+
+const OptionChip: FC<OptionChipProps> = ({ index, option, chosen, recommended, disabled, onPick }) => {
+  const pick = useCallback(() => {
+    onPick(index, option);
+  }, [index, onPick, option]);
+  return (
+    <button
+      type="button"
+      aria-pressed={chosen}
+      disabled={disabled}
+      onClick={pick}
+      className={cn(
+        "inline-flex h-6 items-center gap-1 rounded-chip border px-2 text-xs transition-[background-color,border-color,color] duration-(--dur-press)",
+        chosen ? "border-accent-line bg-accent-soft text-ink" : "border-line bg-surface text-ink-2 hover:border-line-strong hover:text-ink",
+      )}
+    >
+      {option}
+      {recommended ? <span className={tag({ tone: "live" })}>My pick</span> : null}
+    </button>
   );
 };
 

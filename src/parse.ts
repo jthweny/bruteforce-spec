@@ -2,7 +2,11 @@ import type {
   Approach, CoverageItem, DeviationInput, DroppedNote, Finding, JudgedChange,
   NoteDecision, Priority, ResponseKind, ResponseMap, ValidationContext,
 } from "./contracts.ts";
-
+import { QUESTION_DETAIL } from "./contracts.ts";
+import type { MemoryDiffOp } from "./memory.ts";
+import type { CandidateLesson } from "./memory-scan.ts";
+import { isProposalKind, isProposalSize, isProposalVerdict, PROPOSAL_SIZES, type ProposalItem, type ShadowPrediction } from "./taste.ts";
+import type { BuildSlice } from "./worktree-builder.ts";
 export class FormatError extends Error {
   constructor(message: string) {
     super(message);
@@ -162,6 +166,23 @@ function items(body: string): string[] {
   return result;
 }
 
+/** Like `items`, and a detail line ("Why I'm asking:", "Options:", "My pick:") also continues the question above, indented or not. */
+function questionItems(body: string): string[] {
+  const result: string[] = [];
+  for (const line of body.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    if ((/^\s/.test(line) || QUESTION_DETAIL.test(line)) && result.length) result[result.length - 1] += ` ${line.trim()}`;
+    else result.push(line.trim());
+  }
+  return result;
+}
+
+function questionList(body: string): string[] {
+  const questions = isNone(body) ? [] : questionItems(body).map((line) => substantive(line.replace(/^(?:[-*]|\d+[.)])\s+/, ""), "Question"));
+  if (questions.length > 5) fail("At most five questions are allowed");
+  return questions;
+}
+
 const DEVIATION_FIELD = /^(?:[-*+]\s+|\d+[.)]\s+)?(?:\*\*(Change|Why|Gain|Cost|Size|Literal)(?::\*\*|\*\*:)|__(Change|Why|Gain|Cost|Size|Literal)(?::__|__:)|(Change|Why|Gain|Cost|Size|Literal):)\s*(.*)$/i;
 
 function deviations(body: string): DeviationInput[] {
@@ -289,9 +310,12 @@ function parse(kind: ResponseKind, text: string, context: ValidationContext): Re
     case "intent": {
       const fields = layout(sections(text), ["What you asked for", "What I think you are really after", "Must keep", "Assumptions", "Done means", "Questions"]);
       for (const name of ["What you asked for", "What I think you are really after", "Must keep", "Done means"]) substantive(fields[name], name);
-      const questions = isNone(fields.Questions!) ? [] : items(fields.Questions!).map((line) => substantive(line.replace(/^(?:[-*]|\d+[.)])\s+/, ""), "Question"));
-      if (questions.length > 5) fail("At most five questions are allowed");
-      return { text, questions };
+      return { text, questions: questionList(fields.Questions!) };
+    }
+    case "brainstorm": {
+      const fields = layout(sections(text), ["Playback", "Calls I made", "Approaches", "Questions"]);
+      substantive(fields.Playback, "Playback");
+      return { text, questions: questionList(fields.Questions!) };
     }
     case "seed":
     case "merge":
@@ -321,6 +345,33 @@ function parse(kind: ResponseKind, text: string, context: ValidationContext): Re
         issues: substantive(fields["Potential issues"], "Potential issues"),
         approach: approach(fields["Contrarian approach"]!.replace(/^### /gm, "## ")),
       };
+    }
+    case "web-research": {
+      const fields = layout(sections(text), ["Questions investigated", "Findings", "Sources"]);
+      const questions = items(fields["Questions investigated"]!).map((line) => substantive(line.replace(/^(?:[-*+]|\d+[.)])\s+/, ""), "Question"));
+      if (!questions.length) fail("Questions investigated must list at least one question");
+      const findings = substantive(fields.Findings, "Findings");
+      const sources = items(fields.Sources!).map((line) => substantive(line.replace(/^(?:[-*+]|\d+[.)])\s+/, ""), "Source"));
+      if (!sources.length) fail("Sources must list at least one source");
+      return { questions, findings, sources, text };
+    }
+    case "research-seed": {
+      const fields = layout(sections(text), ["Angle", "Questions", "Hypotheses", "Where to look"]);
+      substantive(fields.Angle, "Angle");
+      const questions = items(fields.Questions!).map((line) => substantive(line.replace(/^(?:[-*+]|\d+[.)])\s+/, ""), "Question"));
+      if (questions.length < 3) fail("Questions must list at least three questions");
+      return { questions, text };
+    }
+    case "research-judge": {
+      const fields = layout(sections(text), ["Well supported", "Contested or weak", "Gaps", "What matters most"]);
+      for (const name of ["Well supported", "Contested or weak", "Gaps"]) if (!fields[name]!.trim()) fail(`${name} must say None when it has nothing`);
+      return { supported: fields["Well supported"]!.trim(), weak: fields["Contested or weak"]!.trim(), gaps: fields.Gaps!.trim(), priorities: substantive(fields["What matters most"], "What matters most"), text };
+    }
+    case "research-report": {
+      const fields = layout(sections(text), ["Question", "Short answer", "Findings", "Contested or uncertain", "Gaps", "What this means for a spec", "Sources"]);
+      for (const name of ["Question", "Short answer", "Findings", "What this means for a spec", "Sources"]) substantive(fields[name], name);
+      for (const name of ["Contested or uncertain", "Gaps"]) if (!fields[name]!.trim()) fail(`${name} must say None when it has nothing`);
+      return { report: `${text.trim()}\n` };
     }
     case "critic": {
       const found = sections(text);
@@ -490,6 +541,10 @@ function parse(kind: ResponseKind, text: string, context: ValidationContext): Re
       }
       return { spec };
     }
+    case "quick-spec": {
+      const { spec } = finalSpec(text, context, false);
+      return { spec };
+    }
     case "review": {
       const fields = layout(sections(text), ["Findings"]);
       const findings: Finding[] = isNone(fields.Findings!) ? [] : items(fields.Findings!).map((line) => {
@@ -498,6 +553,285 @@ function parse(kind: ResponseKind, text: string, context: ValidationContext): Re
         return { severity: match[1]!.toLowerCase() as Finding["severity"], text: substantive(match[2], "Finding") };
       });
       return { findings, text };
+    }
+    case "scout": {
+      const fields = layout(sections(text), ["Summary", "Findings"]);
+      return {
+        summary: substantive(fields.Summary, "Scout summary"),
+        findings: substantive(fields.Findings, "Scout findings"),
+      };
+    }
+    case "scout-merge": {
+      const fields = layout(sections(text), ["Summary", "Codebase Map"]);
+      return {
+        summary: substantive(fields.Summary, "Scout merge summary"),
+        codebaseMap: substantive(fields["Codebase Map"], "Codebase Map"),
+      };
+    }
+    case "propose-seed": {
+      const fields = layout(sections(text), ["Summary", "Proposals"]);
+      const summary = substantive(fields.Summary, "Proposal seed summary");
+      const payload = jsonLine(fields.Proposals!, ["proposals"], ["proposals"]);
+      const rawList = array(payload.proposals, "proposals");
+      if (!rawList.length) fail("proposals must include at least one candidate");
+      const proposals: Omit<ProposalItem, "id">[] = rawList.map(item => {
+        const entry = record(item, ["title", "size", "kind", "summary", "specExcerpt", "files", "impact", "effort", "risk"], ["title", "size", "kind", "summary", "files", "impact", "effort", "risk"], "proposal candidate");
+        if (!isProposalSize(entry.size)) fail("Proposal size must be small, medium or large");
+        if (!isProposalKind(entry.kind)) fail("Proposal kind must be addition or simplification");
+        const files = array(entry.files, "proposal files").map(file => substantive(file, "Proposal file path"));
+        const summaryText = substantive(entry.summary, "Proposal summary");
+        const excerptText = typeof entry.specExcerpt === "string" && entry.specExcerpt.trim() ? entry.specExcerpt.trim() : summaryText;
+        return {
+          title: substantive(entry.title, "Proposal title"),
+          size: entry.size,
+          kind: entry.kind,
+          summary: summaryText,
+          specExcerpt: excerptText,
+          files,
+          impact: substantive(entry.impact, "Proposal impact"),
+          effort: substantive(entry.effort, "Proposal effort"),
+          risk: typeof entry.risk === "string" && entry.risk.trim() ? entry.risk.trim() : fail("Proposal risk must be non-empty"),
+        };
+      });
+      return { summary, proposals };
+    }
+    case "propose-merge": {
+      const fields = layout(sections(text), ["Summary", "Proposals"]);
+      const summary = substantive(fields.Summary, "Proposals merge summary");
+      const payload = jsonLine(fields.Proposals!, ["proposals"], ["proposals"]);
+      const rawList = array(payload.proposals, "proposals");
+      if (rawList.length < 3) fail("Merged proposals must contain at least 3 items");
+      const parsed = rawList.map(item => {
+        const entry = record(item, ["id", "title", "size", "kind", "summary", "specExcerpt", "files", "impact", "effort", "risk"], ["title", "size", "kind", "summary", "files", "impact", "effort", "risk"], "proposal");
+        if (!isProposalSize(entry.size)) fail("Proposal size must be small, medium or large");
+        if (!isProposalKind(entry.kind)) fail("Proposal kind must be addition or simplification");
+        const files = array(entry.files, "proposal files").map(file => substantive(file, "Proposal file path"));
+        const summaryText = substantive(entry.summary, "Proposal summary");
+        const excerptText = typeof entry.specExcerpt === "string" && entry.specExcerpt.trim() ? entry.specExcerpt.trim() : summaryText;
+        return {
+          title: substantive(entry.title, "Proposal title"),
+          size: entry.size,
+          kind: entry.kind,
+          summary: summaryText,
+          specExcerpt: excerptText,
+          files,
+          impact: substantive(entry.impact, "Proposal impact"),
+          effort: substantive(entry.effort, "Proposal effort"),
+          risk: typeof entry.risk === "string" && entry.risk.trim() ? entry.risk.trim() : fail("Proposal risk must be non-empty"),
+        };
+      });
+      const ordered = PROPOSAL_SIZES.flatMap(size => parsed.filter(item => item.size === size));
+      const proposals: ProposalItem[] = ordered.map((item, idx) => ({
+        id: `P-${String(idx + 1).padStart(2, "0")}`,
+        ...item,
+      }));
+      return { summary, proposals };
+    }
+    case "spec-items": {
+      const fields = layout(sections(text), ["Summary", "Proposals"]);
+      const summary = substantive(fields.Summary, "Spec items summary");
+      const payload = jsonLine(fields.Proposals!, ["proposals"], ["proposals"]);
+      const rawList = array(payload.proposals, "proposals");
+      if (!rawList.length) fail("Spec items must contain at least 1 item");
+      const parsed = rawList.map(item => {
+        const entry = record(item, ["id", "title", "size", "kind", "summary", "specExcerpt", "files", "impact", "effort", "risk"], ["title", "size", "kind", "summary", "specExcerpt", "files", "impact", "effort", "risk"], "spec item");
+        if (!isProposalSize(entry.size)) fail("Spec item size must be small, medium or large");
+        if (!isProposalKind(entry.kind)) fail("Spec item kind must be addition or simplification");
+        const files = array(entry.files, "spec item files").map(file => substantive(file, "Spec item file path"));
+        return {
+          title: substantive(entry.title, "Spec item title"),
+          size: entry.size,
+          kind: entry.kind,
+          summary: substantive(entry.summary, "Spec item summary"),
+          specExcerpt: substantive(entry.specExcerpt, "Spec item excerpt"),
+          files,
+          impact: substantive(entry.impact, "Spec item impact"),
+          effort: substantive(entry.effort, "Spec item effort"),
+          risk: typeof entry.risk === "string" && entry.risk.trim() ? entry.risk.trim() : fail("Spec item risk must be non-empty"),
+        };
+      });
+      const ordered = PROPOSAL_SIZES.flatMap(size => parsed.filter(item => item.size === size));
+      const proposals: ProposalItem[] = ordered.map((item, idx) => ({
+        id: `P-${String(idx + 1).padStart(2, "0")}`,
+        ...item,
+      }));
+      return { summary, proposals };
+    }
+    case "taste-judge": {
+      const fields = layout(sections(text), ["Reasoning", "Verdict"]);
+      const reasoning = substantive(fields.Reasoning, "Taste judge reasoning");
+      const payload = jsonLine(fields.Verdict!, ["decisions"], ["decisions"]);
+      const decisions: ShadowPrediction[] = array(payload.decisions, "decisions").map(item => {
+        const entry = record(item, ["id", "verdict", "reason"], ["id", "verdict", "reason"], "taste decision");
+        const id = substantive(entry.id, "Proposal id");
+        if (!isProposalVerdict(entry.verdict)) fail("Proposal verdict must be approve, reject or defer");
+        return {
+          id,
+          verdict: entry.verdict,
+          reason: substantive(entry.reason, "Taste reason"),
+        };
+      });
+      exactUnique(decisions.map(item => item.id), context.proposalIds, "proposal ids");
+      return { reasoning, decisions };
+    }
+    case "build-plan": {
+      const fields = layout(sections(text), ["Summary", "Slices"]);
+      const summary = substantive(fields.Summary, "Build plan summary");
+      const payload = jsonLine(fields.Slices!, ["slices"], ["slices"]);
+      const rawList = array(payload.slices, "slices");
+      if (!rawList.length) fail("Build plan must define at least one slice");
+      const slices: BuildSlice[] = rawList.map((item, idx) => {
+        const entry = record(item, ["id", "title", "files", "dependsOn", "instructions"], ["title", "files", "dependsOn", "instructions"], "build slice");
+        const rawId = typeof entry.id === "string" && entry.id.trim() ? entry.id.trim() : `slice-${idx + 1}`;
+        if (!/^[A-Za-z0-9_-]+$/.test(rawId)) fail(`Invalid slice id: ${rawId}`);
+        const files = array(entry.files, "slice files").map(file => substantive(file, "Slice file path"));
+        const dependsOn = array(entry.dependsOn, "slice dependsOn").map(dep => substantive(dep, "Slice dependency id"));
+        return {
+          id: rawId,
+          title: substantive(entry.title, "Slice title"),
+          files,
+          dependsOn,
+          instructions: substantive(entry.instructions, "Slice instructions"),
+        };
+      });
+      const ids = slices.map(item => item.id);
+      exactUnique(ids, undefined, "slice ids");
+      const idSet = new Set(ids);
+      for (const slice of slices) {
+        for (const dep of slice.dependsOn) {
+          if (dep === slice.id || !idSet.has(dep)) fail(`Slice ${slice.id} has invalid dependsOn reference: ${dep}`);
+        }
+      }
+      const depsById = new Map(slices.map(slice => [slice.id, slice.dependsOn]));
+      const visitState = new Map<string, "visiting" | "visited">();
+      const stack: string[] = [];
+      const visit = (id: string): void => {
+        visitState.set(id, "visiting");
+        stack.push(id);
+        for (const dep of depsById.get(id) ?? []) {
+          const state = visitState.get(dep);
+          if (state === "visiting") {
+            const cycle = [...stack.slice(stack.indexOf(dep)), dep];
+            fail(`Build plan contains a dependency cycle: ${cycle.join(" -> ")}`);
+          }
+          if (!state) visit(dep);
+        }
+        stack.pop();
+        visitState.set(id, "visited");
+      };
+      for (const slice of slices) {
+        if (!visitState.has(slice.id)) visit(slice.id);
+      }
+      return { summary, slices };
+    }
+    case "build-slice": {
+      const fields = layout(sections(text), ["Summary", "Verification"]);
+      return {
+        summary: substantive(fields.Summary, "Build slice summary"),
+        verification: substantive(fields.Verification, "Build slice verification"),
+      };
+    }
+    case "build-fix": {
+      const fields = layout(sections(text), ["Summary", "Resolution"]);
+      return {
+        summary: substantive(fields.Summary, "Build fix summary"),
+        resolution: substantive(fields.Resolution, "Build fix resolution"),
+      };
+    }
+    case "memory-search": {
+      const fields = layout(sections(text), ["Summary", "Selected"]);
+      const summary = substantive(fields.Summary, "Memory search summary");
+      const payload = jsonLine(fields.Selected!, ["entryIds"], ["entryIds"]);
+      const allowed = context.memoryIds ? new Set(context.memoryIds) : undefined;
+      const entryIds = array(payload.entryIds, "entryIds")
+        .map(id => substantive(id, "Memory entry id"))
+        .filter(id => !allowed || allowed.has(id));
+      return { summary, entryIds: [...new Set(entryIds)] };
+    }
+    case "memory-check": {
+      const fields = layout(sections(text), ["Summary", "Contradictions"]);
+      const summary = substantive(fields.Summary, "Memory check summary");
+      const payload = jsonLine(fields.Contradictions!, ["contradictions"], ["contradictions"]);
+      const allowed = context.memoryIds ? new Set(context.memoryIds) : undefined;
+      const contradictions = array(payload.contradictions, "contradictions").flatMap(raw => {
+        const item = record(raw, ["entryId", "promptConflict", "reason"], ["entryId", "promptConflict", "reason"], "memory contradiction");
+        const entryId = substantive(item.entryId, "Contradiction entryId");
+        if (allowed && !allowed.has(entryId)) return [];
+        return [{
+          entryId,
+          promptConflict: substantive(item.promptConflict, "Prompt conflict"),
+          reason: substantive(item.reason, "Contradiction reason"),
+        }];
+      });
+      return { summary, contradictions };
+    }
+    case "memory-scan": {
+      const fields = layout(sections(text), ["Summary", "Candidates"]);
+      const summary = substantive(fields.Summary, "Memory scan summary");
+      const payload = jsonLine(fields.Candidates!, ["candidates"], ["candidates"]);
+      const candidates: CandidateLesson[] = array(payload.candidates, "candidates").map(raw => {
+        const item = record(
+          raw,
+          ["category", "scope", "rule", "evidence", "supersededAttempt"],
+          ["category", "scope", "rule", "evidence"],
+          "memory candidate",
+        );
+        const scope = item.scope === "project" ? "project" : "global";
+        return {
+          category: substantive(item.category, "Candidate category"),
+          scope,
+          rule: substantive(item.rule, "Candidate rule"),
+          evidence: substantive(item.evidence, "Candidate evidence"),
+          ...(typeof item.supersededAttempt === "string" && item.supersededAttempt.trim()
+            ? { supersededAttempt: item.supersededAttempt.trim() }
+            : {}),
+        };
+      });
+      return { summary, candidates };
+    }
+    case "memory-curate": {
+      const fields = layout(sections(text), ["Summary", "Operations"]);
+      const summary = substantive(fields.Summary, "Memory curate summary");
+      const payload = jsonLine(fields.Operations!, ["operations"], ["operations"]);
+      const operations: MemoryDiffOp[] = array(payload.operations, "operations").map(raw => {
+        const item = record(
+          raw,
+          ["op", "entryId", "category", "categoryLabel", "beforeText", "afterText", "reason"],
+          ["op", "reason"],
+          "memory diff op",
+        );
+        const reason = substantive(item.reason, "Memory op reason");
+        if (item.op === "add") {
+          return {
+            op: "add",
+            category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "general",
+            ...(typeof item.categoryLabel === "string" && item.categoryLabel.trim() ? { categoryLabel: item.categoryLabel.trim() } : {}),
+            afterText: substantive(item.afterText, "Memory add afterText"),
+            reason,
+          };
+        }
+        if (item.op === "update") {
+          return {
+            op: "update",
+            entryId: substantive(item.entryId, "Memory update entryId"),
+            category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "general",
+            beforeText: typeof item.beforeText === "string" ? item.beforeText : "",
+            afterText: substantive(item.afterText, "Memory update afterText"),
+            reason,
+          };
+        }
+        if (item.op === "remove") {
+          return {
+            op: "remove",
+            entryId: substantive(item.entryId, "Memory remove entryId"),
+            category: typeof item.category === "string" && item.category.trim() ? item.category.trim() : "general",
+            beforeText: typeof item.beforeText === "string" ? item.beforeText : "",
+            reason,
+          };
+        }
+        fail(`Invalid memory diff op: ${String(item.op)}`);
+      });
+      return { summary, operations };
     }
   }
 }

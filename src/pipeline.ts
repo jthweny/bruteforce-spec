@@ -1,25 +1,50 @@
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Approach, ContextFile, CoverageItem, DeviationInput, EditSeedFile, Finding, JudgedChange, ModelBackend, Priority, ResponseMap } from "./contracts.ts";
-import { Caller, FatalError, StopSignal, modelKey, type CallResult, type CallSpec, type RunContext } from "./caller.ts";
+import { join, resolve } from "node:path";
+import { BRAINSTORM_ROUND_HEADING, brainstormProgress, type Approach, type CallKind, type ContextFile, type CoverageItem, type DeviationInput, type EditSeedFile, type Finding, type JudgedChange, type ModelBackend, type Priority, type ResponseMap, type StageControlKey, type Thinking } from "./contracts.ts";
+import { activeModelKeys } from "./call-budget.ts";
+import { Caller, FatalError, StopSignal, type CallResult, type CallSpec, type RunContext } from "./caller.ts";
 import { parseResponse } from "./parse.ts";
-import { CONTEXT_SCAN_SYSTEM_PROMPT, UNMUTATE_SYSTEM_PROMPT, buildPrompt, CRITIC_LENSES, FOCUSES, PERSONALITY_ORDER, SEED_LENSES, type PersonalityName } from "./prompts.ts";
+import { BUILD_SYSTEM_PROMPT, CONTEXT_SCAN_SYSTEM_PROMPT, RESEARCH_ANGLES, RESEARCH_ONLY_ANGLES, SCOUT_SYSTEM_PROMPT, UNMUTATE_SYSTEM_PROMPT, WEB_RESEARCH_SYSTEM_PROMPT, buildPrompt, CRITIC_LENSES, FOCUSES, PERSONALITY_ORDER, SEED_LENSES, type PersonalityName } from "./prompts.ts";
+import { SCOUT_ANGLES, mergeAgentsDoc, readExistingAgentsDoc, syncRepoAgentsFile } from "./agents-map.ts";
 import { verifyScannedFiles } from "./context-scan.ts";
 import { listRepoFiles } from "./scan-tools.ts";
+import {
+  applyMemoryDiffOps,
+  formatInjectedMemoryContext,
+  formatMemoriesForCatalog,
+  loadMemoryStore,
+  projectCategoryForRepo,
+  saveMemoryStore,
+  selectEntriesByCategories,
+  stagePendingMemoryProposal,
+  type MemoryCheckArtifact,
+  type MemoryContradictionItem,
+  type MemoryEntry,
+} from "./memory.ts";
+import { normalizeCuratedOps } from "./memory-scan.ts";
 import type { RunState, Stage } from "./store.ts";
-import { UNMUTATE_MODEL, durationMs } from "./settings.ts";
+import { DEFAULT_RESEARCH_LAYERS, UNMUTATE_MODEL, durationMs } from "./settings.ts";
+import { appendTasteDecisions, buildApprovedScope, formatProposalsMarkdown, formatTasteForPrompt, loadTasteLedger, MIN_SHADOW_CALIBRATION_ENTRIES, type ProposalDecisionItem, type ProposalsArtifact, type TasteDecision } from "./taste.ts";
+import { executeWorktreeBuild } from "./worktree-builder.ts";
+import { fileWorktreeCheckpoint } from "./build-recovery.ts";
+import { hasUnfinishedBuild, upcomingStages } from "./resume-plan.ts";
+import { SITE_REFERENCE_DIR, WEBSITE_REFERENCE_FILE } from "./mimic-url.ts";
+import type { BuildSlice } from "./worktree-builder.ts";
 /** Which budget stopped further work: --max-calls or --time-limit. Either way the run still finishes with a spec. */
 type Limit = "call-limit" | "time-limit";
 
 const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const FOCUS_TAGS = ["missing requirements", "edge cases", "existing tools", "what can be removed", "builder's critique", "open"];
 const CRITIC_TAGS = ["hindsight", "walk the build", "outside view"];
+const RESEARCH_TAGS = ["feasibility & docs", "existing tools & prior art", "failure modes & gotchas", "alternatives & tradeoffs"];
 export { UNMUTATE_MODEL } from "./settings.ts";
 const STAGE_TITLES: Record<Stage, string> = {
-  "context-scan": "Context scan", "un-mutate": "Un-mutate", "intent": "Stage 1. Intent", "blind-seeds": "Stage 2. Blind seeds", "first-judge": "Stage 3. First judge", "loopback": "Loopback",
+  "context-scan": "Context scan", "deep-scan": "Deep scout", "un-mutate": "Un-mutate", "memory": "Memory check", "intent": "Stage 1. Intent", "propose": "Spec review",
+  "blind-seeds": "Stage 2. Blind seeds", "first-judge": "Stage 3. First judge", "loopback": "Loopback", "web-research": "Web research",
   "angle-check": "Angle check", "challenge-rounds": "Stage 4. Challenge rounds", "drift-check": "Stage 5. Drift check",
-  "compress": "Stage 6. Compress", "coverage-check": "Stage 6. Coverage check", "fresh-review": "Stage 7. Fresh review", "done": "Done",
+  "compress": "Stage 6. Compress", "coverage-check": "Stage 6. Coverage check", "fresh-review": "Stage 7. Fresh review",
+  "build": "Stage 8. Build", "verify": "Stage 9. Verify", "done": "Done",
 };
 
 export interface Ui { log(line: string): void; stage(title: string, state: RunState): void }
@@ -62,6 +87,30 @@ async function settle<T>(work: Promise<T>[]): Promise<T[]> {
   const failures = results.filter((item): item is PromiseRejectedResult => item.status === "rejected").map(item => item.reason as unknown);
   if (failures.length) throw failures.find(item => !(item instanceof StopSignal)) ?? failures[0];
   return results.map(item => (item as PromiseFulfilledResult<T>).value);
+}
+
+/** Runs `items` with at most `limit` in flight at once; if one rejects, stops starting new items and waits for in-flight ones. */
+async function settleParallel<Item, T>(items: readonly Item[], limit: number, fn: (item: Item, index: number) => Promise<T>): Promise<T[]> {
+  const concurrency = Math.max(1, Math.min(limit, items.length || 1));
+  const settled: PromiseSettledResult<T>[] = new Array(items.length);
+  let nextIndex = 0;
+  let aborted = false;
+  const worker = async (): Promise<void> => {
+    while (!aborted) {
+      const index = nextIndex++;
+      if (index >= items.length) return;
+      try {
+        settled[index] = { status: "fulfilled", value: await fn(items[index]!, index) };
+      } catch (reason) {
+        aborted = true;
+        settled[index] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  const failures = settled.filter((item): item is PromiseRejectedResult => item?.status === "rejected").map(item => item.reason as unknown);
+  if (failures.length) throw failures.find(item => !(item instanceof StopSignal)) ?? failures[0];
+  return settled.map(item => (item as PromiseFulfilledResult<T>).value);
 }
 
 /** Inserts the fresh-review blockers under "Your call", creating that section at the top if needed. */
@@ -110,6 +159,20 @@ export class Pipeline {
   private mergedNotes = new Set<string>();
   /** The loopback ran or was skipped for good; its decision's Result line goes into the report. */
   private loopbackResult?: string;
+  /** Post-seeding web research ran or was skipped; its summary goes into the report. */
+  private webResearchResult?: string;
+  /** Report line of a research-only run: briefs, layers, agents and web requests behind research-report.md. */
+  private researchResult?: string;
+  /** Refreshed codebase map body from --deep-scan, passed to --build agents when present. */
+  private agentsMapText = "";
+  /** Report line for --deep-scan when enabled. */
+  private deepScanReport?: string;
+  /** Report line for --propose when enabled. */
+  private proposeReport?: string;
+  /** Report line for --build when enabled. */
+  private buildReport?: string;
+  /** Report line for --memory when enabled. */
+  private memoryReport?: string;
 
   constructor(private run: RunContext, backend: ModelBackend, private ui: Ui, retryDelayMs: number) {
     this.caller = new Caller(run, backend, retryDelayMs);
@@ -125,6 +188,8 @@ export class Pipeline {
 
   private async stage(stage: Stage, detail = ""): Promise<void> {
     this.state.stage = stage;
+    const marker = `reached:${stage}`;
+    if (!this.state.written.effects.includes(marker)) this.state.written.effects.push(marker);
     await this.run.save();
     this.ui.stage(`${STAGE_TITLES[stage]}${detail}`, this.state);
   }
@@ -154,7 +219,7 @@ export class Pipeline {
 
   /** Calls still needed to always finish with a spec: drift check if due, compress, coverage, patch and review. */
   private reserve(changes = this.former.length): number {
-    return (changes >= 2 ? this.settings.judgeVotes * changes : 0) + 3 + (this.settings.noReview ? 0 : 1);
+    return (changes >= 2 ? this.settings.judgeVotes * changes : 0) + 3 + (this.settings.noReview ? 0 : 1) + (this.settings.build ? 2 : 0);
   }
 
   /**
@@ -273,14 +338,47 @@ export class Pipeline {
   }
 
   private models(): (string | undefined)[] {
-    const { model, judgeModel, reviewModel, finishModel, seedModels, noReview, noHedge } = this.settings;
-    const all = [...(noHedge ? [UNMUTATE_MODEL] : []), model, judgeModel ?? model, finishModel ?? model, ...(noReview ? [] : [reviewModel ?? finishModel ?? model]), ...seedModels];
-    return [...new Map(all.map(item => [modelKey(item), item])).values()];
+    return activeModelKeys(this.settings, UNMUTATE_MODEL).map(item => item || undefined);
   }
 
   private seedModel(index: number): string | undefined {
     const { seedModels, model } = this.settings;
     return seedModels.length ? seedModels[index % seedModels.length] : model;
+  }
+
+  private stageModel(stage: StageControlKey, index = 0, fallback?: string): string | undefined {
+    const list = this.settings.stageModels?.[stage];
+    if (list?.length) return list[index % list.length];
+    if (fallback !== undefined) return fallback;
+    switch (stage) {
+      case "scout":
+      case "seeds":
+      case "loopback":
+      case "rounds":
+        return this.seedModel(index);
+      case "judges":
+        return this.settings.judgeModel ?? this.settings.model;
+      case "write":
+      case "propose":
+      case "build":
+        return this.settings.finishModel ?? this.settings.model;
+      case "review":
+        return this.settings.reviewModel ?? this.settings.finishModel ?? this.settings.model;
+      default:
+        return this.settings.model;
+    }
+  }
+
+  private stageThinking(stage: StageControlKey, builtInDefault?: Thinking): Thinking | undefined {
+    return this.settings.stageThinking?.[stage]
+      ?? (stage === "research" ? this.settings.webResearchThinking : undefined)
+      ?? builtInDefault
+      ?? this.settings.thinking;
+  }
+
+  private stageLimit(stage: StageControlKey): number {
+    const configured = this.settings.stageParallel?.[stage] ?? (stage === "build" ? this.settings.buildAgents : undefined) ?? this.state.parallel;
+    return Math.max(1, Math.min(configured, this.state.parallel));
   }
 
   /** The thinking style of a call slot. Seeds and round requests share the seed-model slot numbering. */
@@ -328,13 +426,20 @@ export class Pipeline {
     const sources = new Map<number, string>();
     const v1 = /Champion v1: ([^\.\s]+)\./.exec(this.decisions.find(block => block.includes("Champion v1:")) ?? "")?.[1];
     if (v1) sources.set(1, v1);
+    for (const line of this.rejected) {
+      for (const match of line.matchAll(/Champion v(\d+) \(([^)]+)\) was replaced by ([^\s(]+) \(v(\d+)\)/g)) {
+        if (match[2]) sources.set(Number(match[1]), match[2]);
+        if (match[3]) sources.set(Number(match[4]), match[3]);
+      }
+    }
     for (const block of this.decisions) {
       for (const match of block.matchAll(/was replaced by ([^\s(]+) \(v(\d+)\)/g)) sources.set(Number(match[2]), match[1]!);
+      for (const match of block.matchAll(/was replaced by v(\d+) \(([^)]+)\)/g)) sources.set(Number(match[1]), match[2]!);
     }
     const championText = await this.folder.readOptional("champion.md");
     if (championText) {
       const version = this.state.championVersion;
-      this.champion = { version, source: sources.get(version) ?? "", approach: parseResponse("seed", championText) };
+      this.champion = { version, source: sources.get(version) ?? this.state.championSource ?? "", approach: parseResponse("seed", championText) };
       for (let v = version - 1; v >= 1; v--) {
         const text = await this.folder.readOptional(`champions/v${v}.md`);
         if (text) this.former.push({ version: v, source: sources.get(v) ?? `champion-v${v}`, approach: parseResponse("seed", text) });
@@ -356,6 +461,8 @@ export class Pipeline {
     }
     const loopback = this.decisions.find(block => /^### J-\d+ Loopback\n/.test(block));
     if (loopback) this.loopbackResult = /^Result: (.+)$/m.exec(loopback)?.[1] ?? "";
+    const research = this.decisions.find(block => /^### J-\d+ Web research\n/.test(block));
+    if (research) this.webResearchResult = /^Result: (.+)$/m.exec(research)?.[1] ?? "";
 
     let roundsRun = 0, quiet = 0;
     for (let n = 1; ; n++) {
@@ -401,7 +508,8 @@ export class Pipeline {
     const result = await this.call({
       id: "context-scan",
       kind: "context-scan",
-      model: this.settings.model,
+      model: this.stageModel("scan"),
+      thinking: this.stageThinking("scan"),
       system: CONTEXT_SCAN_SYSTEM_PROMPT,
       tools: "scan",
       workDir: repoDir,
@@ -446,6 +554,446 @@ export class Pipeline {
     ];
     await this.folder.append("decisions.md", `### Context scan\n\n${lines.join("\n")}\n\n`);
     this.consumePending();
+    await this.run.save();
+  }
+
+  /**
+   * Deep Scout (--deep-scan). Runs parallel personality-driven read-only scouts across distinct
+   * repository angles, merges their findings into a size-bounded `## Codebase Map` block while
+   * keeping human rules untouched, attaches `context/agents.md` to downstream prompts, and optionally
+   * syncs `<repoDir>/AGENTS.md`.
+   */
+  private async deepScan(rawIdea: string): Promise<void> {
+    if (this.state.written.effects.includes("deep-scan-applied")) {
+      const saved = await this.folder.readOptional("context/agents.md");
+      if (saved) {
+        this.agentsMapText = saved;
+        if (!this.context.some(item => item.name === "AGENTS.md")) {
+          this.context.push({ name: "AGENTS.md", text: saved });
+        }
+      }
+      this.deepScanReport = `refreshed AGENTS.md codebase map (${this.settings.scoutSeeds} scouts)${this.settings.syncAgents ? " and synced repository AGENTS.md" : ""}.`;
+      return;
+    }
+    const repoDir = this.state.sourceDir || process.cwd();
+    const existing = await readExistingAgentsDoc(repoDir);
+    if (existing) {
+      await this.folder.writeOnce("context/agents.original.md", existing.fullText);
+    }
+    const { files: repoFiles } = await listRepoFiles(repoDir, undefined, 150);
+    const count = this.settings.scoutSeeds;
+    await this.stage("deep-scan", ` (${count} scouts + merge)`);
+    const ids = Array.from({ length: count }, (_, i) => `scout-${pad(i + 1)}`);
+    const results = await settleParallel(ids, this.stageLimit("scout"), (id, i) => this.call({
+      id,
+      kind: "scout",
+      model: this.stageModel("scout", i),
+      thinking: this.stageThinking("scout", "low"),
+      system: SCOUT_SYSTEM_PROMPT,
+      tools: "scan",
+      workDir: repoDir,
+      prompt: buildPrompt({
+        kind: "scout",
+        idea: rawIdea,
+        personality: this.personality(i),
+        scoutAngle: SCOUT_ANGLES[i % SCOUT_ANGLES.length],
+        existingAgentsPinned: existing?.pinnedText ?? "",
+        existingAgentsMap: existing?.priorMap ?? "",
+        repoFiles,
+      }),
+      parse: text => parseResponse("scout", text),
+    }));
+    const findings: { id: string; angle: string; text: string }[] = [];
+    results.forEach((res, i) => {
+      if (res.ok) {
+        findings.push({
+          id: ids[i]!,
+          angle: SCOUT_ANGLES[i % SCOUT_ANGLES.length]!,
+          text: res.value.findings,
+        });
+      }
+    });
+    if (!findings.length) {
+      throw new FatalError("Every deep-scan scout call failed.", ids);
+    }
+    const merged = await this.call({
+      id: "scout-merge",
+      kind: "scout-merge",
+      model: this.stageModel("scout", 0, this.settings.model),
+      thinking: this.stageThinking("scout", "low"),
+      prompt: buildPrompt({
+        kind: "scout-merge",
+        existingAgentsPinned: existing?.pinnedText ?? "",
+        existingAgentsMap: existing?.priorMap ?? "",
+        scoutFindings: findings,
+      }),
+      parse: text => parseResponse("scout-merge", text),
+    });
+    if (!merged.ok) throw new FatalError(`Merging AGENTS.md scout findings failed: ${merged.error}`, ["scout-merge"]);
+
+    const rootSeed = existing?.hasRootAgentsMd ? existing.fullText : existing?.pinnedText;
+    const fullAgentsDoc = mergeAgentsDoc(rootSeed, merged.value.codebaseMap);
+    await this.folder.write("context/agents.md", fullAgentsDoc);
+    this.agentsMapText = merged.value.codebaseMap;
+    if (!this.state.context.some(item => item.file === "context/agents.md")) {
+      this.state.context.push({ name: "AGENTS.md", file: "context/agents.md" });
+    }
+    const existingIdx = this.context.findIndex(item => item.name === "AGENTS.md");
+    if (existingIdx >= 0) this.context[existingIdx] = { name: "AGENTS.md", text: fullAgentsDoc };
+    else this.context.push({ name: "AGENTS.md", text: fullAgentsDoc });
+
+    if (this.settings.syncAgents) {
+      await syncRepoAgentsFile(repoDir, fullAgentsDoc);
+    }
+    this.deepScanReport = `merged ${findings.length} personality scouts into context/agents.md (${fullAgentsDoc.length} chars)${this.settings.syncAgents ? " and synced AGENTS.md" : ""}.`;
+    this.state.written.effects.push("deep-scan-applied");
+    await this.folder.append(
+      "decisions.md",
+      `### Deep scout\n\nMerged ${findings.length} scouts into AGENTS.md (${fullAgentsDoc.length} chars). Summary: ${oneLine(merged.value.summary)}\n\n`,
+    );
+    this.consumePending();
+    await this.run.save();
+  }
+
+  /**
+   * Spec-first review & approval (--propose). Extracts reviewable work items directly from the
+   * completed `spec.md`, runs either auto-judge selection (`--auto-approve` / `--no-ask`) or
+   * shadow-judge calibration + single human pause, and scopes downstream `--build` strictly to
+   * the approved spec passages (while keeping `spec.md` intact on disk).
+   */
+  private async reviewAndScopeSpec(
+    spec: string,
+  ): Promise<{ status: "paused" } | { status: "empty" } | { status: "ready"; buildSpec: string }> {
+    const repoDir = this.state.sourceDir || process.cwd();
+    const ledger = await loadTasteLedger(repoDir);
+    const tasteHistory = formatTasteForPrompt(ledger);
+
+    let existingValid = false;
+    if (await this.folder.exists("proposals.json")) {
+      try {
+        const rawCheck = JSON.parse(await this.folder.read("proposals.json")) as ProposalsArtifact;
+        existingValid = Array.isArray(rawCheck.proposals)
+          && rawCheck.proposals.length > 0
+          && rawCheck.proposals.every(item => typeof item.specExcerpt === "string" && item.specExcerpt.trim().length > 0);
+      } catch {
+        existingValid = false;
+      }
+    }
+
+    if (!existingValid) {
+      this.state.written.answers = false;
+      await this.stage("propose", " (extracting spec items)");
+      const itemsId = this.finishId("spec-items");
+      const extracted = await this.call({
+        id: itemsId,
+        kind: "spec-items",
+        model: this.stageModel("propose", 0),
+        thinking: this.stageThinking("propose"),
+        prompt: buildPrompt({
+          kind: "spec-items",
+          intent: this.intent,
+          spec,
+          tasteHistory,
+        }),
+        parse: text => parseResponse("spec-items", text),
+      });
+      if (!extracted.ok) throw new FatalError(`Extracting spec review items failed: ${extracted.error}`, [itemsId]);
+
+      const proposals = extracted.value.proposals;
+      const proposalsText = formatProposalsMarkdown(proposals);
+      const proposalIds = proposals.map(item => item.id);
+      const autoMode = this.settings.autoApprove.length > 0 || this.settings.noAsk;
+      const judgeId = this.finishId("taste-judge");
+
+      if (autoMode) {
+        const allowedSizes = this.settings.autoApprove.length ? this.settings.autoApprove : ["small", "medium"] as const;
+        const judged = await this.call({
+          id: judgeId,
+          kind: "taste-judge",
+          model: this.stageModel("propose", 1, this.settings.judgeModel ?? this.settings.model),
+          thinking: this.stageThinking("propose"),
+          prompt: buildPrompt({
+            kind: "taste-judge",
+            intent: this.intent,
+            context: this.context,
+            tasteHistory,
+            proposalsText,
+            proposalIds,
+            allowedAutoSizes: [...allowedSizes],
+            maxApprove: this.settings.maxApprove,
+          }),
+          parse: text => parseResponse("taste-judge", text, { proposalIds }),
+        });
+        if (!judged.ok) throw new FatalError(`Auto-judge failed: ${judged.error}`, [judgeId]);
+
+        const allowedSet = new Set<string>(allowedSizes);
+        const byId = new Map(proposals.map(item => [item.id, item]));
+        let approvedSoFar = 0;
+        const decisions: ProposalDecisionItem[] = judged.value.decisions.map(item => {
+          const prop = byId.get(item.id);
+          if (!prop) return { id: item.id, verdict: "defer", reason: item.reason, source: "auto-judge" };
+          if (item.verdict === "approve" && !allowedSet.has(prop.size)) {
+            return { id: item.id, verdict: "defer", reason: `Held for human review outside --auto-approve (${allowedSizes.join(",")})`, source: "auto-judge" };
+          }
+          if (item.verdict === "approve" && approvedSoFar >= this.settings.maxApprove) {
+            return { id: item.id, verdict: "defer", reason: `Deferred past --max-approve ${this.settings.maxApprove} cap`, source: "auto-judge" };
+          }
+          if (item.verdict === "approve") approvedSoFar++;
+          return { id: item.id, verdict: item.verdict, reason: item.reason, source: "auto-judge" };
+        });
+
+        const nowIso = new Date().toISOString();
+        const ledgerEntries: TasteDecision[] = decisions.flatMap(dec => {
+          const prop = byId.get(dec.id);
+          if (!prop) return [];
+          return [{
+            runId: this.state.id,
+            at: nowIso,
+            proposalId: prop.id,
+            title: prop.title,
+            summary: prop.summary,
+            size: prop.size,
+            kind: prop.kind,
+            verdict: dec.verdict,
+            reason: dec.reason,
+            source: "auto-judge" as const,
+          }];
+        });
+        await appendTasteDecisions(repoDir, ledgerEntries);
+
+        const artifact: ProposalsArtifact = {
+          proposals,
+          tasteHistoryCount: ledger.length,
+          decisions,
+        };
+        await this.folder.write("proposals.md", proposalsText);
+        await this.folder.write("proposals.json", JSON.stringify(artifact, null, 2));
+        this.state.proposalSummary = {
+          total: proposals.length,
+          approved: decisions.filter(d => d.verdict === "approve").map(d => d.id),
+          rejected: decisions.filter(d => d.verdict === "reject").map(d => d.id),
+          deferred: decisions.filter(d => d.verdict === "defer").map(d => d.id),
+          autoApproved: true,
+        };
+        this.state.written.answers = true;
+        this.consumePending();
+        await this.run.save();
+      } else {
+        let shadowPredictions: ProposalsArtifact["shadowPredictions"];
+        if (ledger.length >= MIN_SHADOW_CALIBRATION_ENTRIES) {
+          const shadow = await this.call({
+            id: judgeId,
+            kind: "taste-judge",
+            model: this.settings.judgeModel ?? this.settings.model,
+            prompt: buildPrompt({
+              kind: "taste-judge",
+              intent: this.intent,
+              context: this.context,
+              tasteHistory,
+              proposalsText,
+              proposalIds,
+            }),
+            parse: text => parseResponse("taste-judge", text, { proposalIds }),
+          });
+          if (shadow.ok) {
+            shadowPredictions = shadow.value.decisions;
+          }
+        }
+        const artifact: ProposalsArtifact = {
+          proposals,
+          tasteHistoryCount: ledger.length,
+          ...(shadowPredictions ? { shadowPredictions } : {}),
+        };
+        await this.folder.write("proposals.md", formatProposalsMarkdown(proposals, shadowPredictions));
+        await this.folder.write("proposals.json", JSON.stringify(artifact, null, 2));
+        this.consumePending();
+        await this.run.save();
+      }
+    }
+
+    if (!this.state.written.answers) return { status: "paused" };
+
+    const rawArtifact = await this.folder.read("proposals.json");
+    const artifact = JSON.parse(rawArtifact) as ProposalsArtifact;
+    const decisions = artifact.decisions ?? [];
+    const approvedIds = new Set(decisions.filter(item => item.verdict === "approve").map(item => item.id));
+    const approved = artifact.proposals.filter(item => approvedIds.has(item.id));
+    const rejectedCount = decisions.filter(item => item.verdict === "reject").length;
+    const deferredCount = decisions.filter(item => item.verdict === "defer").length;
+    const cal = artifact.calibrationMatch;
+    const calNote = cal ? ` Shadow judge matched ${cal.matched}/${cal.total} (${Math.round(cal.rate * 100)}%) of your calls.` : "";
+    this.proposeReport = `${approved.length} approved (${approved.map(item => item.id).join(", ") || "none"}), ${rejectedCount} rejected, ${deferredCount} deferred out of ${artifact.proposals.length}.${calNote}`;
+
+    if (!this.state.written.effects.includes("proposals-decided")) {
+      await this.decide(
+        "Proposal selection",
+        [
+          `Selected ${approved.length} of ${artifact.proposals.length} spec items (${rejectedCount} rejected, ${deferredCount} deferred).${calNote}`,
+          ...decisions
+            .filter(item => item.verdict === "approve" || item.verdict === "reject")
+            .map(item => `- ${item.id} [${item.verdict}] (${item.source}): ${item.reason || "no reason recorded"}`),
+        ],
+        `${approved.length} approved`,
+      );
+      this.state.written.effects.push("proposals-decided");
+      await this.run.save();
+    }
+
+    if (!approved.length) {
+      return { status: "empty" };
+    }
+    return { status: "ready", buildSpec: buildApprovedScope(approved) };
+  }
+
+  /**
+   * Worktree Builder (--build). Slices `spec.md` into file-disjoint work units, executes sub-agents
+   * in isolated `git worktree` branches, merges clean slices sequentially, runs `--verify-cmd` and
+   * optional `--e2e-cmd` (with 1 repair pass), and fast-forwards the repo only when verification passes.
+   */
+  private async worktreeBuild(spec: string): Promise<void> {
+    if (!this.settings.build) return;
+    if (this.state.written.effects.includes("build-applied")) {
+      const summary = this.state.buildSummary;
+      if (summary) {
+        this.buildReport = `${summary.mergedCount}/${summary.slicesTotal} slices merged; verified=${summary.verified}${summary.commit ? ` (commit ${summary.commit})` : ""}${summary.rolledBack ? " [rolled back on failed verification]" : ""}.`;
+      }
+      return;
+    }
+    const repoDir = this.state.sourceDir || process.cwd();
+    const { files: repoFiles } = await listRepoFiles(repoDir, undefined, 250);
+    // omp and openai agents read through tools confined to the worktree, which map this name; the others read the folder itself.
+    const referenceDir = await this.folder.exists(SITE_REFERENCE_DIR) ? this.folder.file(SITE_REFERENCE_DIR) : undefined;
+    const toolsMapReference = this.settings.backend === undefined || this.settings.backend === "omp" || this.settings.backend === "openai";
+    const reference = referenceDir ? { referenceDir } : {};
+    const buildBrief = {
+      spec, agentsMap: this.agentsMapText,
+      websiteReference: this.context.find(item => item.name === WEBSITE_REFERENCE_FILE)?.text,
+      ...(referenceDir ? { referencePath: toolsMapReference ? SITE_REFERENCE_DIR : referenceDir } : {}),
+    };
+    await this.stage("build", " (planning slices)");
+    const planId = this.finishId("build-plan");
+    const plan = await this.call({
+      id: planId,
+      kind: "build-plan",
+      model: this.stageModel("build", 0),
+      thinking: this.stageThinking("build"),
+      prompt: buildPrompt({
+        kind: "build-plan",
+        ...buildBrief,
+        repoFiles,
+      }),
+      parse: text => parseResponse("build-plan", text),
+    });
+    if (!plan.ok) throw new FatalError(`Planning build slices failed: ${plan.error}`, [planId]);
+
+    const timeoutMs = durationMs(this.settings.callTimeout);
+    const syncedAgentsDoc = this.settings.syncAgents ? await this.folder.readOptional("context/agents.md") : undefined;
+    const shared = {
+      repoDir,
+      timeoutMs,
+      ...(this.settings.verifyCmd ? { verifyCmd: this.settings.verifyCmd } : {}),
+      ...(this.settings.e2eCmd ? { e2eCmd: this.settings.e2eCmd } : {}),
+      onVerifyStage: async () => { await this.stage("verify", this.settings.e2eCmd ? " (verify + E2E)" : " (verify)"); },
+      runConflictFix: async (slice: BuildSlice, integrationDir: string, conflictFiles: string[], gitDiff: string) => {
+        const res = await this.call({
+          id: this.finishId(`build-conflict-${slice.id}`), kind: "build-fix" as const,
+          model: this.stageModel("build", 0), thinking: this.stageThinking("build"),
+          system: BUILD_SYSTEM_PROMPT, tools: "build" as const, workDir: integrationDir, ...reference,
+          prompt: buildPrompt({ kind: "build-fix" as const, ...buildBrief, slice, conflictFiles, conflictDiff: gitDiff }),
+          parse: text => parseResponse("build-fix", text),
+        });
+        return res.ok ? { ok: true as const, summary: res.value.summary } : { ok: false as const, error: res.error };
+      },
+      runVerifyFix: async (integrationDir: string, failureReport: string) => {
+        const res = await this.call({
+          id: this.finishId("build-verify-fix"), kind: "build-fix" as const,
+          model: this.stageModel("build", 0), thinking: this.stageThinking("build"),
+          system: BUILD_SYSTEM_PROMPT, tools: "build" as const, workDir: integrationDir, ...reference,
+          prompt: buildPrompt({ kind: "build-fix" as const, ...buildBrief, failureReport }),
+          parse: text => parseResponse("build-fix", text),
+        });
+        return res.ok ? { ok: true as const, summary: res.value.summary } : { ok: false as const, error: res.error };
+      },
+    };
+    const checkpoint = fileWorktreeCheckpoint(this.folder.file("build-checkpoint.json"));
+    const savedCheckpoint = await checkpoint.read();
+    const summary = await executeWorktreeBuild({
+      ...shared,
+      runId: this.state.id,
+      slices: plan.value.slices,
+      ...(syncedAgentsDoc ? { syncedAgentsDoc } : {}),
+      maxParallel: this.stageLimit("build"),
+      checkpoint,
+      log: line => this.ui.log(line),
+      runSlice: async (slice, worktreeDir) => {
+        const sliceIndex = Math.max(0, plan.value.slices.findIndex(item => item.id === slice.id));
+        const res = await this.call({
+          id: this.finishId(`build-${slice.id}`), kind: "build-slice",
+          model: this.stageModel("build", sliceIndex), thinking: this.stageThinking("build"),
+          system: BUILD_SYSTEM_PROMPT, tools: "build", workDir: worktreeDir, ...reference,
+          prompt: buildPrompt({ kind: "build-slice", ...buildBrief, slice }),
+          parse: text => parseResponse("build-slice", text),
+        });
+        return res.ok ? { ok: true, summary: res.value.summary } : { ok: false, error: res.error };
+      },
+      resume: savedCheckpoint,
+    });
+
+    const buildDoc = [
+      "# Worktree Build & Verification",
+      "",
+      `- Waves: ${summary.waves.map((wave, i) => `W${i + 1} [${wave.join(", ")}]`).join(" → ") || "none"}`,
+      `- Slices merged: ${summary.mergedCount} of ${summary.slices.length}`,
+      `- Verified: ${summary.verified ? "yes" : "no"}${summary.rolledBack ? " (rolled back cleanly)" : ""}`,
+      ...(summary.e2eVerified !== undefined ? [`- E2E verified: ${summary.e2eVerified ? "yes" : "no"}`] : []),
+      ...(summary.integrationCommit ? [`- Commit: ${summary.integrationCommit} (${summary.appliedToRepo ? "applied to repository" : `saved on branch ${summary.integrationBranch ?? ""}`})`] : []),
+      "",
+      "## Slice outcomes",
+      ...summary.slices.map(item => `- **${item.id}** (${item.title}): \`${item.status}\`${item.commit ? ` @ ${item.commit}` : ""}${item.filesChanged.length ? ` — files: ${item.filesChanged.join(", ")}` : ""}${item.note ? ` — ${oneLine(item.note)}` : ""}`),
+      ...(summary.verifyOutput ? ["", "## Verify output", "```", summary.verifyOutput.slice(-6000), "```"] : []),
+      ...(summary.e2eOutput ? ["", "## E2E output", "```", summary.e2eOutput.slice(-6000), "```"] : []),
+      "",
+    ].join("\n");
+    await this.folder.write("build.md", buildDoc);
+
+    this.state.buildSummary = {
+      slicesTotal: summary.slices.length,
+      mergedCount: summary.mergedCount,
+      verified: summary.verified,
+      appliedToRepo: summary.appliedToRepo,
+      ...(summary.integrationCommit ? { commit: summary.integrationCommit } : {}),
+      ...(summary.integrationBranch ? { branch: summary.integrationBranch } : {}),
+      ...(summary.rolledBack ? { rolledBack: true } : {}),
+    };
+    const locationNote = summary.rolledBack
+      ? "rolled back because verification failed"
+      : summary.appliedToRepo
+        ? `fast-forwarded repository to ${summary.integrationCommit ?? "HEAD"}`
+        : summary.integrationBranch
+          ? `preserved on branch ${summary.integrationBranch} (working tree had local edits)`
+          : "no code changes produced";
+    this.buildReport = `${summary.mergedCount}/${summary.slices.length} slices merged (${locationNote}).`;
+    const failedSlices = summary.slices.filter(item => item.status === "failed");
+    if (failedSlices.length) {
+      const failedSet = new Set(this.state.calls.failed);
+      this.pendingCalls = this.pendingCalls.filter(id => !failedSet.has(id));
+      this.consumePending();
+      await this.run.save();
+      throw new FatalError(
+        `Worktree build failed on ${failedSlices.map(item => item.id).join(", ")}. Switch the build model or fix credentials, then continue.`,
+        this.state.calls.failed.filter(id => id.startsWith("build-")),
+      );
+    }
+    await this.decide(
+      "Worktree build",
+      [
+        `Planned ${summary.slices.length} ${summary.slices.length === 1 ? "slice" : "slices"} across ${summary.waves.length} ${summary.waves.length === 1 ? "wave" : "waves"}.`,
+        ...summary.slices.map(item => `- ${item.id} [${item.status}]: ${item.title}${item.filesChanged.length ? ` (${item.filesChanged.join(", ")})` : ""}`),
+        `Result: ${this.buildReport}`,
+      ],
+      this.buildReport,
+    );
+    if (summary.verified && (summary.appliedToRepo || summary.mergedCount === 0)) this.state.written.effects.push("build-applied");
     await this.run.save();
   }
 
@@ -502,6 +1050,253 @@ export class Pipeline {
     }
   }
 
+  /**
+   * --brainstorm: a "Chat more" reply the user saved as "From the user, brainstorm N" gets one call that plays back
+   * what it now understands, lays out approaches and asks the next batch; the run then pauses for the user again.
+   */
+  private async brainstormRound(): Promise<void> {
+    const intent = await this.folder.read("intent.md");
+    const { asked, replied } = brainstormProgress(intent);
+    if (replied < asked) return;
+    const round = asked + 1;
+    const id = `brainstorm-${round}`;
+    await this.stage("intent", ` (brainstorm round ${round})`);
+    const result = await this.call({ id, kind: "brainstorm", model: this.stageModel("intent"), thinking: this.stageThinking("intent"),
+      prompt: buildPrompt({ kind: "brainstorm", idea: this.idea, intent, context: this.context, round }), parse: text => parseResponse("brainstorm", text) });
+    if (!result.ok) throw new FatalError(`Brainstorm round ${round} failed: ${result.error}`, [id]);
+    // Its ## headings become ### so intent.md keeps one ## section per round.
+    await this.folder.appendText("intent.md", `\n## ${BRAINSTORM_ROUND_HEADING} ${round}\n\n${result.value.text.trim().replace(/^#{1,2} /gm, "### ")}\n`);
+  }
+
+  private async prepareMemory(): Promise<"paused" | "ready"> {
+    const repoDir = this.state.sourceDir || process.cwd();
+    const store = await loadMemoryStore(repoDir);
+    const checkMode = this.settings.memoryCheck;
+    const selectionMode = this.settings.memoryMode;
+
+    let artifact: MemoryCheckArtifact | undefined;
+    const existingRaw = await this.folder.readOptional("memory-check.json");
+    if (existingRaw) {
+      try {
+        artifact = JSON.parse(existingRaw) as MemoryCheckArtifact;
+      } catch {
+        artifact = undefined;
+      }
+    }
+
+    if (!artifact) {
+      await this.stage("memory", selectionMode === "search" ? " (searching & checking preferences)" : " (checking preferences)");
+      let selected: MemoryEntry[];
+      if (selectionMode === "all") {
+        selected = [...store.entries];
+      } else if (selectionMode === "search") {
+        if (!store.entries.length) {
+          selected = [];
+        } else {
+          const searchRes = await this.call({
+            id: "memory-search",
+            kind: "memory-search",
+            model: this.stageModel("memory"),
+            thinking: this.stageThinking("memory"),
+            prompt: buildPrompt({
+              kind: "memory-search",
+              idea: this.idea,
+              memoryEntries: store.entries.map(item => ({ id: item.id, category: item.category, text: item.text })),
+            }),
+            parse: text => parseResponse("memory-search", text, { memoryIds: store.entries.map(item => item.id) }),
+          });
+          if (searchRes.ok) {
+            const picked = new Set(searchRes.value.entryIds);
+            selected = store.entries.filter(item => picked.has(item.id));
+          } else {
+            selected = selectEntriesByCategories(store, this.settings.memoryCategories, repoDir);
+          }
+        }
+      } else {
+        selected = selectEntriesByCategories(store, this.settings.memoryCategories, repoDir);
+      }
+
+      let summary = `Loaded ${selected.length} preference ${selected.length === 1 ? "memory" : "memories"} (${selectionMode}).`;
+      let contradictions: MemoryContradictionItem[] = [];
+      if (checkMode !== "off" && selected.length > 0) {
+        const checkRes = await this.call({
+          id: "memory-check",
+          kind: "memory-check",
+          model: this.stageModel("memory"),
+          thinking: this.stageThinking("memory"),
+          prompt: buildPrompt({
+            kind: "memory-check",
+            idea: this.idea,
+            memoryEntries: selected.map(item => ({ id: item.id, category: item.category, text: item.text })),
+          }),
+          parse: text => parseResponse("memory-check", text, { memoryIds: selected.map(item => item.id) }),
+        });
+        if (checkRes.ok) {
+          summary = checkRes.value.summary;
+          const byId = new Map(selected.map(item => [item.id, item]));
+          contradictions = checkRes.value.contradictions.flatMap(item => {
+            const entry = byId.get(item.entryId);
+            return entry
+              ? [{
+                  entryId: entry.id,
+                  category: entry.category,
+                  memoryText: entry.text,
+                  promptConflict: item.promptConflict,
+                  reason: item.reason,
+                }]
+              : [];
+          });
+        }
+      }
+
+      const needsUserPause =
+        (checkMode === "confirm" && contradictions.length > 0)
+        || checkMode === "confirm-always";
+      const autoSuppressed = checkMode === "auto" ? contradictions.map(item => item.entryId) : [];
+      artifact = {
+        mode: checkMode,
+        selectionMode,
+        selectedEntryIds: selected.map(item => item.id),
+        summary,
+        contradictions,
+        ...(!needsUserPause
+          ? {
+              suppressedEntryIds: autoSuppressed,
+              confirmedBy: checkMode === "auto" && contradictions.length > 0 ? ("auto" as const) : ("none" as const),
+            }
+          : {}),
+      };
+      await this.folder.write("memory-check.json", `${JSON.stringify(artifact, null, 2)}\n`);
+      if (!needsUserPause) {
+        this.state.written.memoryAnswers = true;
+      }
+      this.consumePending();
+      await this.run.save();
+    }
+
+    if (!this.state.written.memoryAnswers) {
+      return "paused";
+    }
+
+    const suppressed = new Set(artifact.suppressedEntryIds ?? []);
+    const selectedSet = new Set(artifact.selectedEntryIds);
+    const activeEntries = store.entries.filter(item => selectedSet.has(item.id) && !suppressed.has(item.id));
+    const formatted = formatInjectedMemoryContext(store, activeEntries, selectionMode);
+    if (formatted && !this.context.some(item => item.name === "memory.md")) {
+      const target = `context/${this.state.context.length + 1}-memory.md`;
+      if (!this.state.context.some(item => item.name === "memory.md")) {
+        await this.folder.writeOnce(target, formatted);
+        this.state.context.push({ name: "memory.md", file: target });
+      }
+      this.context.push({ name: "memory.md", text: formatted });
+    }
+    this.state.memorySummary = {
+      selectionMode,
+      injectedCount: activeEntries.length,
+      contradictionsFound: artifact.contradictions.length,
+      suppressedCount: suppressed.size,
+      reviewMode: this.settings.memoryReview,
+      ...(this.state.memorySummary?.curatedOpsCount !== undefined ? { curatedOpsCount: this.state.memorySummary.curatedOpsCount } : {}),
+      ...(this.state.memorySummary?.proposalId ? { proposalId: this.state.memorySummary.proposalId } : {}),
+    };
+    this.memoryReport = `${activeEntries.length} preferences injected (${selectionMode}${suppressed.size ? `, ${suppressed.size} suppressed in favor of prompt` : ""}).`;
+    if (!this.state.written.effects.includes("memory-injected")) {
+      await this.decide("Preference memory", [
+        artifact.summary,
+        `Injected ${activeEntries.length} ${activeEntries.length === 1 ? "preference" : "preferences"}; suppressed ${suppressed.size}.`,
+      ], `${activeEntries.length} preferences active`);
+      this.state.written.effects.push("memory-injected");
+      await this.run.save();
+    }
+    return "ready";
+  }
+
+  private async curateRunMemory(): Promise<void> {
+    if (!this.settings.memory || this.state.written.effects.includes("memory-curated")) return;
+    const repoDir = this.state.sourceDir || process.cwd();
+    const store = await loadMemoryStore(repoDir);
+    const projCat = projectCategoryForRepo(repoDir);
+
+    let approvalFeedback = "";
+    if (this.settings.propose && this.settings.learnProposals) {
+      const propRaw = await this.folder.readOptional("proposals.json");
+      if (propRaw) {
+        try {
+          const parsed = JSON.parse(propRaw) as ProposalsArtifact;
+          const lines = (parsed.decisions ?? [])
+            .filter(item => item.source === "user" && item.reason && item.reason !== "Not selected in this batch")
+            .map(item => `${item.id} [${item.verdict}]: ${item.reason}`);
+          if (parsed.extraNotes?.trim()) lines.unshift(`Overall feedback on the 15 ideas: ${parsed.extraNotes.trim()}`);
+          approvalFeedback = lines.join("\n");
+        } catch {
+          approvalFeedback = "";
+        }
+      }
+    }
+
+    const curateId = this.finishId("memory-curate");
+    const res = await this.call({
+      id: curateId,
+      kind: "memory-curate",
+      model: this.stageModel("memory"),
+      thinking: this.stageThinking("memory"),
+      prompt: buildPrompt({
+        kind: "memory-curate",
+        curateSource: approvalFeedback ? "proposal-feedback" : "prompt-morph",
+        idea: this.idea,
+        ...(approvalFeedback ? { userFeedback: approvalFeedback } : {}),
+        memoryCatalog: formatMemoriesForCatalog(store),
+        projectCategoryId: projCat.id,
+      }),
+      parse: text => parseResponse("memory-curate", text),
+    });
+
+    if (res.ok) {
+      const validOps = normalizeCuratedOps(res.value.operations, store.entries, projCat.id);
+      if (validOps.length > 0) {
+        if (this.settings.memoryReview === "auto") {
+          const applied = applyMemoryDiffOps(store, validOps, approvalFeedback ? "proposal-feedback" : "prompt-morph", repoDir);
+          if (applied.appliedCount > 0) {
+            await saveMemoryStore(applied.store, `run-${this.state.id}`, process.env);
+          }
+          if (this.state.memorySummary) {
+            this.state.memorySummary.curatedOpsCount = applied.appliedCount;
+          }
+        } else {
+          const proposal = await stagePendingMemoryProposal({
+            source: approvalFeedback ? "proposal-feedback" : "prompt-morph",
+            runId: this.state.id,
+            runName: this.state.shortName,
+            summary: res.value.summary,
+            operations: validOps,
+          });
+          if (this.state.memorySummary) {
+            this.state.memorySummary.curatedOpsCount = validOps.length;
+            this.state.memorySummary.proposalId = proposal.id;
+          }
+        }
+      }
+    }
+    this.state.written.effects.push("memory-curated");
+    await this.run.save();
+  }
+
+  private async completeRun(): Promise<"completed"> {
+    await this.curateRunMemory();
+    if (this.settings.neverAgain && !this.state.neverAgain) {
+      const stagedId = this.state.memorySummary?.proposalId;
+      this.state.neverAgain = {
+        asked: true,
+        status: stagedId ? "proposed" : "pending",
+        ...(stagedId ? { proposalId: stagedId } : {}),
+      };
+    }
+    await this.stage("done");
+    this.state.report = this.composeFinalReport();
+    await this.folder.write("report.md", this.state.report);
+    return "completed";
+  }
+
   async execute(): Promise<"paused" | "completed"> {
     // The seed is ironed in place; the raw material sits beside it as *.original. A resume must shape
     // the original again, not the already shaped text.
@@ -513,29 +1308,118 @@ export class Pipeline {
     await this.restoreState();
     await this.caller.reopen(this.state.retryOnResume);
     this.state.retryOnResume = [];
-    for (const model of this.models()) await this.caller.probe(model);
+    const unfinishedBuild = hasUnfinishedBuild(this.state);
+    if (unfinishedBuild) {
+      for (const id of this.state.calls.failed) {
+        if (id.startsWith("build-")) {
+          this.consumed.delete(id);
+          this.state.written.effects = this.state.written.effects.filter(effect => effect !== `consumed:${id}`);
+        }
+      }
+    } else if (this.state.written.effects.includes("reached:done") && await this.folder.exists("report.md")) {
+      return this.completeRun();
+    }
+    if (this.state.calls.started.length === 0) {
+      for (const model of this.models()) await this.caller.probe(model);
+    } else {
+      const upcoming = upcomingStages(this.state, []);
+      const resumeModels = [...new Set(upcoming.flatMap(stage => {
+        const custom = this.settings.stageModels[stage];
+        return custom?.length ? [...custom] : [this.stageModel(stage, 0)];
+      }))];
+      for (const model of resumeModels) await this.caller.probe(model);
+    }
     if (this.settings.autoScan) await this.contextScan(idea);
+    if (this.settings.deepScan) await this.deepScan(idea);
     if (this.settings.noHedge) await this.unmutate(idea);
     else this.idea = idea;
+    if (this.settings.memory) {
+      const memOutcome = await this.prepareMemory();
+      if (memOutcome === "paused") return "paused";
+    }
+    if (this.settings.propose) {
+      const repoDir = this.state.sourceDir || process.cwd();
+      const ledger = await loadTasteLedger(repoDir);
+      if (ledger.length && !this.context.some(item => item.name === "taste-ledger.md")) {
+        this.context.push({ name: "taste-ledger.md", text: formatTasteForPrompt(ledger) });
+      }
+    }
     await this.stage("intent", " (1 call)");
-    const intent = await this.call({ id: "intent", kind: "intent", model: this.settings.model,
-      prompt: buildPrompt({ kind: "intent", idea: this.idea, context: this.context }), parse: text => parseResponse("intent", text) });
+    // A spec taken from --spec-from was already agreed; asking what the user means would hold up a run that only builds it.
+    const pauses = !this.settings.propose && !this.settings.noAsk && !this.settings.specFrom;
+    const intent = await this.call({ id: "intent", kind: "intent", model: this.stageModel("intent"), thinking: this.stageThinking("intent"),
+      prompt: buildPrompt({ kind: "intent", idea: this.idea, context: this.context, brainstorm: pauses && this.settings.brainstorm }), parse: text => parseResponse("intent", text) });
     if (!intent.ok) throw new FatalError(`The intent step failed: ${intent.error}`, ["intent"]);
     await this.folder.writeOnce("intent.md", `${intent.value.text.trim()}\n`);
-    if (!this.settings.noAsk && !this.state.written.answers) return "paused";
+    // In --propose mode, skip pausing on generic intent questions so the single human pause happens after spec.md is written.
+    if (pauses && !this.state.written.answers) {
+      if (this.settings.brainstorm) await this.brainstormRound();
+      return "paused";
+    }
     this.intent = await this.folder.read("intent.md");
-    await this.applyFollowUps();
 
-    await this.loopback(await this.blindSeedsAndJudge());
-    await this.angleChecks();
-    await this.challengeRounds();
-    await this.driftCheck();
-    const spec = await this.compressAndCover();
-    await this.freshReview(spec);
-    await this.stage("done");
-    this.state.report = this.report();
-    await this.folder.write("report.md", this.state.report);
-    return "completed";
+    await this.applyFollowUps();
+    if (this.settings.researchOnly) return this.researchRun();
+
+    const savedPlan = this.state.specPlan?.pass === this.pass && this.state.written.spec > 0 && await this.folder.exists("spec.md");
+    if (!savedPlan) {
+      if (this.settings.specFrom) {
+        // The spec was planned, checked and reviewed by the run that wrote it; this run only builds it.
+        const path = resolve(this.state.sourceDir || process.cwd(), this.settings.specFrom);
+        const text = await readFile(path, "utf8").catch(() => undefined);
+        if (!text?.trim()) throw new FatalError(`--spec-from ${this.settings.specFrom} is missing or empty, so there is no spec to build.`);
+        await this.stage("compress", " (spec taken from --spec-from)");
+        await this.writeSpec(1, text);
+        await this.decide("Spec taken over", [`Result: spec.md is a copy of ${path}; this run planned nothing of its own.`], "spec taken from --spec-from");
+      } else if (this.settings.quickSpec) {
+        const repoDir = this.state.sourceDir || process.cwd();
+        const ledger = this.settings.propose ? await loadTasteLedger(repoDir) : [];
+        await this.stage("compress", " (quick spec)");
+        const quickId = this.finishId("quick-spec");
+        const quick = await this.call({
+          id: quickId,
+          kind: "quick-spec",
+          model: this.stageModel("write"),
+          thinking: this.stageThinking("write"),
+          prompt: buildPrompt({
+            kind: "quick-spec",
+            idea: this.idea,
+            intent: this.intent,
+            context: this.context,
+            ...(ledger.length ? { tasteHistory: formatTasteForPrompt(ledger) } : {}),
+          }),
+          parse: text => parseResponse("quick-spec", text),
+        });
+        if (!quick.ok) throw new FatalError(`Writing quick spec failed: ${quick.error}`, [quickId]);
+        await this.writeSpec(1, quick.value.spec);
+        await this.freshReview(quick.value.spec);
+      } else {
+        const standings = await this.blindSeedsAndJudge();
+        await this.loopback(standings);
+        await this.webResearch(standings);
+        await this.angleChecks();
+        await this.challengeRounds();
+        await this.driftCheck();
+        const spec = await this.compressAndCover();
+        await this.freshReview(spec);
+      }
+      this.state.specPlan = { pass: this.pass, report: this.report() };
+      await this.run.save();
+    }
+
+    const finalSpec = await this.folder.read("spec.md");
+    let buildInputSpec = finalSpec;
+    if (this.settings.propose) {
+      const propOutcome = await this.reviewAndScopeSpec(finalSpec);
+      if (propOutcome.status === "paused") return "paused";
+      if (propOutcome.status === "empty") {
+        return this.completeRun();
+      }
+      buildInputSpec = propOutcome.buildSpec;
+    }
+
+    await this.worktreeBuild(buildInputSpec);
+    return this.completeRun();
   }
 
   /**
@@ -558,15 +1442,120 @@ export class Pipeline {
     }
   }
 
+  /**
+   * A research-only run (--research-only). Blind agents write research briefs; web-research agents answer them in
+   * layers, each later layer verifying and filling gaps in what the earlier ones found; judges rate how well the
+   * findings are supported; one call writes research-report.md. No champion, no spec and no build.
+   */
+  private async researchRun(): Promise<"completed"> {
+    const seedIds = Array.from({ length: this.settings.blindSeeds }, (_, i) => `rseed-${pad(i + 1)}`);
+    await this.stage("blind-seeds", ` (${seedIds.length} research briefs)`);
+    const seeded = await settleParallel(seedIds, this.stageLimit("seeds"), (id, i) => this.call({
+      id, kind: "research-seed", model: this.stageModel("seeds", i), thinking: this.stageThinking("seeds"), parse: text => parseResponse("research-seed", text),
+      prompt: buildPrompt({ kind: "research-seed", idea: this.idea, intent: this.intent, context: this.context, personality: this.personality(i) }),
+    }));
+    const briefs: string[] = [];
+    for (const [i, result] of seeded.entries()) {
+      if (!result.ok) continue;
+      await this.folder.writeOnce(`seeds/${seedIds[i]}.md`, `${result.text.trim()}\n`);
+      briefs.push(`# ${seedIds[i]}\n\n${result.text.trim()}`);
+    }
+    if (!briefs.length) throw new FatalError("Every research brief failed.", seedIds);
+    const briefText = briefs.join("\n\n---\n\n");
+
+    const layers = this.settings.researchLayers ?? DEFAULT_RESEARCH_LAYERS;
+    const perLayer = this.settings.webResearchCalls ?? Math.max(1, Math.floor(briefs.length / 2));
+    const minRequests = this.settings.webResearchMin ?? 15;
+    const thinking = this.stageThinking("research", "low") ?? "low";
+    // Findings fill at most half a prompt, so the briefs, the intent and the answer still fit beside them.
+    const cap = Math.max(4_000, Math.floor(this.settings.maxPromptChars * 0.5));
+    const clip = (text: string): string => text.length > cap ? `${text.slice(0, cap)}\n\n(Cut to fit the prompt; the full reports are in research/.)` : text;
+    const found: string[] = [];
+    let agents = 0;
+    let requests = 0;
+    let layersRun = 0;
+    for (let layer = 1; layer <= layers; layer++) {
+      const ids = Array.from({ length: perLayer }, (_, k) => `research-l${layer}-${pad(k + 1)}`);
+      // The first layer is the point of the run. A later one is skipped when a limit leaves no room for it and the report.
+      const hit = layer > 1 && !ids.every(id => this.state.calls.started.includes(id)) ? this.limitHit(ids.length, 0, this.settings.judgeVotes + 1) : undefined;
+      if (hit) {
+        await this.decide(`Web research, layer ${layer}`, [`Result: skipped, ${hit === "call-limit" ? "--max-calls" : "--time-limit"} left no room for it. The report is written from ${layersRun === 1 ? "the first layer" : `${layersRun} layers`}.`]);
+        break;
+      }
+      await this.stage("web-research", ` (layer ${layer} of ${layers}: ${perLayer} ${perLayer === 1 ? "call" : "calls"}, min ${minRequests} web requests each, thinking: ${thinking})`);
+      const soFar = clip(found.join("\n\n---\n\n"));
+      const results = await settleParallel(ids, this.stageLimit("research"), (id, k) => this.call({
+        id, kind: "web-research", model: this.stageModel("research", k), thinking,
+        system: WEB_RESEARCH_SYSTEM_PROMPT, tools: "web", minWebRequests: minRequests, parse: text => parseResponse("web-research", text),
+        prompt: buildPrompt({
+          kind: "web-research", idea: this.idea, intent: this.intent, context: this.context, researchBriefs: briefText,
+          layer: { n: layer, of: layers }, findings: soFar, minWebRequests: minRequests,
+          // Later layers start one focus further on, so the same agent slot does not re-read its own angle.
+          focus: RESEARCH_ONLY_ANGLES[(k + layer - 1) % RESEARCH_ONLY_ANGLES.length],
+        }),
+      }));
+      const lines: string[] = [];
+      let worked = 0;
+      for (const [k, result] of results.entries()) {
+        const id = ids[k]!;
+        if (!result.ok) { lines.push(`- ${id} failed: ${oneLine(result.error)}`); continue; }
+        worked++;
+        const record = await this.caller.record(id);
+        const made = (record?.attempts.find(item => item.n === record.final) ?? record?.attempts.at(-1))?.webRequests;
+        requests += made ?? 0;
+        await this.folder.writeOnce(`research/${id}.md`, `${result.text.trim()}\n`);
+        found.push(`# ${id} (layer ${layer})\n\n${result.text.trim()}`);
+        lines.push(`- ${id}${made !== undefined ? ` (${made} web requests)` : ""}: investigated ${result.value.questions.length} ${result.value.questions.length === 1 ? "question" : "questions"}, cited ${result.value.sources.length} ${result.value.sources.length === 1 ? "source" : "sources"}.`);
+      }
+      agents += worked;
+      await this.decide(`Web research, layer ${layer}`, [...lines, `Result: ${worked} of ${perLayer} ${perLayer === 1 ? "agent" : "agents"} completed.`], `${worked} of ${perLayer} completed`);
+      if (!found.length) throw new FatalError("No web-research call worked, so there is nothing to report.", ids);
+      layersRun = layer;
+    }
+    const findings = clip(found.join("\n\n---\n\n"));
+
+    const judgeIds = Array.from({ length: this.settings.judgeVotes }, (_, j) => `rjudge-${j + 1}`);
+    await this.stage("first-judge", ` (${judgeIds.length} ${judgeIds.length === 1 ? "call" : "calls"} rating the findings)`);
+    const judged = await settleParallel(judgeIds, this.stageLimit("judges"), (id, j) => this.call({
+      id, kind: "research-judge", model: this.stageModel("judges", j), thinking: this.stageThinking("judges"), parse: text => parseResponse("research-judge", text),
+      prompt: buildPrompt({ kind: "research-judge", intent: this.intent, context: this.context, researchBriefs: briefText, findings }),
+    }));
+    const ratings: string[] = [];
+    const judgeLines: string[] = [];
+    for (const [j, result] of judged.entries()) {
+      if (!result.ok) { judgeLines.push(`- Judge ${j + 1} failed: ${oneLine(result.error)}`); continue; }
+      await this.folder.writeOnce(`research/${judgeIds[j]}.md`, `${result.text.trim()}\n`);
+      ratings.push(`# Judge ${j + 1}\n\n${result.text.trim()}`);
+      judgeLines.push(`- Judge ${j + 1} rated the findings.`);
+    }
+    await this.decide("Research judges", [...judgeLines, ratings.length ? `Result: ${ratings.length} of ${judgeIds.length} ratings go to the report writer.` : "Result: every judge failed; the report is written from the findings alone and says so."],
+      `${ratings.length} of ${judgeIds.length} judges rated the findings`);
+
+    await this.stage("compress", " (writing research-report.md)");
+    const reportId = this.finishId("research-report");
+    const written = await this.call({
+      id: reportId, kind: "research-report", model: this.stageModel("write"), thinking: this.stageThinking("write"), parse: text => parseResponse("research-report", text),
+      prompt: buildPrompt({
+        kind: "research-report", idea: this.idea, intent: this.intent, context: this.context, findings,
+        ratings: ratings.length ? ratings.join("\n\n---\n\n") : "No judge rated these findings. Give every claim medium confidence at most and say that the findings were not judged.",
+      }),
+    });
+    if (!written.ok) throw new FatalError(`Writing the research report failed: ${written.error}`, [reportId]);
+    await this.folder.write("research-report.md", written.value.report);
+    this.researchResult = `${briefs.length} ${briefs.length === 1 ? "brief" : "briefs"}, ${layersRun} of ${layers} research ${layers === 1 ? "layer" : "layers"}, ${agents} research ${agents === 1 ? "agent" : "agents"} (${requests} verified web requests), ${ratings.length} of ${judgeIds.length} judges.`;
+    await this.decide("Research report", [`Result: wrote research-report.md from ${this.researchResult}`], "research-report.md written");
+    return this.completeRun();
+  }
+
   /** Runs the blind seeds and the first judge, installs champion v1, and returns every seed's standing, best first. */
   private async blindSeedsAndJudge(): Promise<Standing[]> {
     const count = this.settings.blindSeeds;
     await this.stage("blind-seeds", ` (${count} calls)`);
     const ids = Array.from({ length: count }, (_, i) => `seed-${pad(i + 1)}`);
-    const results = await settle(ids.map((id, i) => this.call({
-      id, kind: "seed", model: this.seedModel(i), parse: text => parseResponse("seed", text),
+    const results = await settleParallel(ids, this.stageLimit("seeds"), (id, i) => this.call({
+      id, kind: "seed", model: this.stageModel("seeds", i), thinking: this.stageThinking("seeds"), parse: text => parseResponse("seed", text),
       prompt: buildPrompt({ kind: "seed", idea: this.idea, intent: this.intent, context: this.context, personality: this.personality(i), lens: this.seedLens(i) }),
-    })));
+    }));
     const seeds: Contender[] = [];
     results.forEach((result, i) => { if (result.ok) seeds.push({ name: ids[i]!, approach: result.value }); });
     if (seeds.length < 3) {
@@ -592,12 +1581,12 @@ export class Pipeline {
       orders.push(order);
     }
     const labels = seeds.map((_, i) => LETTERS[i]!);
-    const judged = await settle(orders.map((order, j) => this.call({
-      id: `judge-${j + 1}`, kind: "ranking", model: this.settings.judgeModel ?? this.settings.model,
+    const judged = await settleParallel(orders, this.stageLimit("judges"), (order, j) => this.call({
+      id: `judge-${j + 1}`, kind: "ranking", model: this.stageModel("judges", j), thinking: this.stageThinking("judges"),
       prompt: buildPrompt({ kind: "ranking", intent: this.intent, context: this.context,
         approaches: order.map((seedIndex, position) => ({ label: labels[position]!, text: seeds[seedIndex]!.approach.text })) }),
       parse: text => parseResponse("ranking", text, { labels }),
-    })));
+    }));
     if (!judged.some(item => item.ok)) throw new FatalError("Every first-judge call failed.", orders.map((_, j) => `judge-${j + 1}`));
 
     const totals = seeds.map(() => 0);
@@ -704,9 +1693,9 @@ export class Pipeline {
       }
     }
     await this.stage("loopback", ` of the top ${top.length} of ${standings.length} seeds (${top.length} ${top.length === 1 ? "call" : "calls"}, then a vote each)`);
-    const results = await settle(top.map((item, k) => this.call({
-      id: ids[k]!, kind: "loopback", model: this.seedModel(item.slot), prompt: prompts[k]!, parse: text => parseResponse("loopback", text),
-    })));
+    const results = await settleParallel(top, this.stageLimit("loopback"), (item, k) => this.call({
+      id: ids[k]!, kind: "loopback", model: this.stageModel("loopback", k, this.seedModel(item.slot)), thinking: this.stageThinking("loopback"), prompt: prompts[k]!, parse: text => parseResponse("loopback", text),
+    }));
     const lines: string[] = [];
     const contenders: Contender[] = [];
     for (const [k, result] of results.entries()) {
@@ -739,6 +1728,96 @@ export class Pipeline {
     await this.decide("Loopback", [...lines, `Result: ${this.loopbackResult}`], this.loopbackResult);
   }
 
+  /**
+   * Post-seeding web research. Spawns half as many parallel agents as the blind seeds that succeeded
+   * (or --web-research-calls if set), at low thinking by default, forcing at least --web-research-min
+   * combined web_search + web_fetch requests each. Findings are saved under research/ and attached to
+   * context/ so angle checks, challenge rounds, and finishing stages use them as grounded context.
+   */
+  private async webResearch(standings: Standing[]): Promise<void> {
+    if (this.state.written.effects.includes("web-research-applied") || this.webResearchResult !== undefined) return;
+    const minRequests = this.settings.webResearchMin ?? 0;
+    if (!minRequests || this.settings.webResearchCalls === 0) return;
+    if (this.settings.noSearch) { this.webResearchResult = "skipped (--no-search)."; return; }
+    if (this.settings.backend === "openai") { this.webResearchResult = "skipped (openai backend has no web search tool)."; return; }
+
+    const count = this.settings.webResearchCalls ?? Math.max(1, Math.floor(standings.length / 2));
+    const thinking = this.stageThinking("research", "low") ?? "low";
+    const ids = Array.from({ length: count }, (_, k) => `research-${pad(k + 1)}`);
+    const seedDigests = standings.map((item, idx) => ({
+      label: LETTERS[idx]!,
+      text: [
+        `${item.seed.name} (#${item.place} of ${standings.length}): ${summaryOf(item.seed.approach)}`,
+        `Risks and unknowns: ${oneLine(/^## Risks and unknowns\s*\n([\s\S]*?)(?=^## |$(?![\s\S]))/m.exec(item.seed.approach.text)?.[1] ?? "") || "None"}`,
+        ...(item.feedback ? [`Judge notes: ${item.feedback}`] : []),
+      ].join("\n"),
+    }));
+    const prompts = ids.map((_, k) => this.fit((_short, dropNice) => buildPrompt({
+      kind: "web-research",
+      intent: this.intent,
+      context: this.context,
+      champion: this.champion.approach.text,
+      approaches: seedDigests,
+      notes: this.notesText({ dropNice }),
+      focus: RESEARCH_ANGLES[k % RESEARCH_ANGLES.length],
+      minWebRequests: minRequests,
+    })));
+    if (!this.committed(ids)) {
+      const hit = this.limitHit(ids.length);
+      const why = hit === "call-limit" ? "--max-calls left no room" : hit === "time-limit" ? "--time-limit left no room"
+        : prompts.some(prompt => !prompt) ? "a prompt was over --max-prompt-chars" : undefined;
+      if (why) {
+        this.webResearchResult = `skipped, ${why}.`;
+        await this.decide("Web research", [`Result: ${this.webResearchResult}`]);
+        this.state.written.effects.push("web-research-applied");
+        await this.run.save();
+        return;
+      }
+    }
+    await this.stage("web-research", ` (${count} ${count === 1 ? "call" : "calls"}, min ${minRequests} web requests each, thinking: ${thinking})`);
+    const results = await settleParallel(ids, this.stageLimit("research"), (id, k) => this.call({
+      id, kind: "web-research", model: this.stageModel("research", k), thinking,
+      system: WEB_RESEARCH_SYSTEM_PROMPT, tools: "web", minWebRequests: minRequests,
+      prompt: prompts[k]?.prompt ?? "", parse: text => parseResponse("web-research", text),
+    }));
+    const lines: string[] = [];
+    const dossierParts: string[] = [];
+    let totalRequests = 0;
+    let succeeded = 0;
+    for (const [k, result] of results.entries()) {
+      const id = ids[k]!;
+      const tag = RESEARCH_TAGS[k % RESEARCH_TAGS.length]!;
+      if (!result.ok) {
+        lines.push(`- ${id} (${tag}) failed: ${oneLine(result.error)}`);
+        continue;
+      }
+      succeeded++;
+      const record = await this.caller.record(id);
+      const finalAttempt = record?.attempts.find(item => item.n === record.final) ?? record?.attempts.at(-1);
+      const reqs = finalAttempt?.webRequests;
+      if (reqs !== undefined) totalRequests += reqs;
+      await this.folder.writeOnce(`research/${id}.md`, `${result.text.trim()}\n`);
+      dossierParts.push(`# ${id} (${tag})\n\n${result.text.trim()}`);
+      lines.push(`- ${id} (${tag}${reqs !== undefined ? `, ${reqs} web requests` : ""}): investigated ${result.value.questions.length} ${result.value.questions.length === 1 ? "question" : "questions"}, cited ${result.value.sources.length} ${result.value.sources.length === 1 ? "source" : "sources"}.`);
+    }
+    if (dossierParts.length && !this.state.context.some(item => item.name === "web-research.md")) {
+      const cap = Math.max(4_000, Math.floor(this.settings.maxPromptChars * 0.35));
+      let dossier = dossierParts.join("\n\n---\n\n");
+      if (dossier.length > cap) dossier = `${dossier.slice(0, cap)}\n\n(Truncated to fit prompt budget; full reports are in research/.)`;
+      const index = this.state.context.length + 1;
+      const target = `context/${index}-web-research.md`;
+      await this.folder.writeOnce(target, `${dossier}\n`);
+      this.state.context.push({ name: "web-research.md", file: target });
+      this.context.push({ name: "web-research.md", text: `${dossier}\n` });
+    }
+    this.webResearchResult = !succeeded
+      ? `no web-research call worked (0 of ${count}); later rounds continue without web research context.`
+      : `${succeeded} of ${count} ${count === 1 ? "agent" : "agents"} completed (${totalRequests} verified web requests, thinking: ${thinking}); added web-research.md to context.`;
+    await this.decide("Web research", [...lines, `Result: ${this.webResearchResult}`], this.webResearchResult);
+    this.state.written.effects.push("web-research-applied");
+    await this.run.save();
+  }
+
   private voteIds(key: string): string[] {
     return Array.from({ length: this.settings.judgeVotes }, (_, j) => `${key}-j${j + 1}`);
   }
@@ -754,11 +1833,11 @@ export class Pipeline {
       const incumbentFirst = (j % 2 === 0) !== flip;
       return { id, challengerLabel: incumbentFirst ? "B" : "A", pair: incumbentFirst ? [incumbent, challenger] : [challenger, incumbent] };
     });
-    const results = await settle(plans.map(plan => this.call({
-      id: plan.id, kind: "vote", model: this.settings.judgeModel ?? this.settings.model,
+    const results = await settleParallel(plans, this.stageLimit("judges"), (plan, j) => this.call({
+      id: plan.id, kind: "vote", model: this.stageModel("judges", j), thinking: this.stageThinking("judges"),
       prompt: buildPrompt({ kind: "vote", intent: this.intent, context: this.context, approaches: plan.pair.map((item, i) => ({ label: LETTERS[i]!, text: item.approach.text })) }),
       parse: text => parseResponse("vote", text),
-    })));
+    }));
     let wins = 0;
     const lines = [...extra];
     const against: string[] = [];
@@ -803,6 +1882,7 @@ export class Pipeline {
     this.champion = { version, source: contender.name, approach: contender.approach };
     this.mergedNotes.clear();
     this.state.championVersion = version;
+    this.state.championSource = contender.name;
     this.state.championChanges = this.former.length;
     this.state.written.effects.push(marker);
     await this.run.save();
@@ -854,11 +1934,11 @@ export class Pipeline {
     this.checksRun++;
     const rejected = this.rejectedText(short);
     const personalities = ids.map((_, k) => this.personality((version - 1) * this.settings.angleCritics + k));
-    const results = await settle(ids.map((id, k) => this.call({
-      id, kind: "critic", model: this.settings.model, tools: k % 3 === 2 && !this.settings.noSearch ? "web" : "none",
+    const results = await settleParallel(ids, this.stageLimit("angles"), (id, k) => this.call({
+      id, kind: "critic", model: this.stageModel("angles", k), thinking: this.stageThinking("angles"), tools: k % 3 === 2 && !this.settings.noSearch ? "web" : "none",
       prompt: buildPrompt({ kind: "critic", intent: this.intent, context: this.context, champion: this.champion.approach.text, rejected, personality: personalities[k], lens: CRITIC_LENSES[k % 3] }),
       parse: text => parseResponse("critic", text),
-    })));
+    }));
     const lines: string[] = [];
     const challengers: Contender[] = [];
     for (const [k, result] of results.entries()) {
@@ -924,11 +2004,15 @@ export class Pipeline {
       this.state.round = round;
       await this.stage("challenge-rounds", `, round ${round} (${perRound} calls at once, then a merge)`);
       const activeIds = this.notes.filter(note => note.active).map(note => note.id);
-      const results = await settle(ids.map((id, s) => this.call({
-        id, kind: "round", model: this.seedModel(slots[s]!),
-        tools: focusIndex(s) === 2 && !this.settings.noSearch ? "web" : "none",
-        prompt: prompts[s]?.prompt ?? "", parse: text => parseResponse("round", text, { noteIds: activeIds }),
-      })));
+      const allNoteIds = this.notes.map(note => note.id);
+      const results = await settleParallel(ids, this.stageLimit("rounds"), async (id, s) => {
+        const cached = this.state.calls.finished.includes(id) || (await this.caller.record(id))?.status === "done";
+        return this.call({
+          id, kind: "round", model: this.stageModel("rounds", s, this.seedModel(slots[s]!)), thinking: this.stageThinking("rounds"),
+          tools: focusIndex(s) === 2 && !this.settings.noSearch ? "web" : "none",
+          prompt: prompts[s]?.prompt ?? "", parse: text => parseResponse("round", text, { noteIds: cached ? allNoteIds : activeIds }),
+        });
+      });
       // No answer at all is not a quiet round: it is uncommitted work to retry.
       if (results.every(result => !result.ok)) {
         throw new FatalError(`Every seed in challenge round ${round} failed, so the round was not counted and will run again on the next bruteforce-spec run.`, ids);
@@ -961,9 +2045,16 @@ export class Pipeline {
           challengers.push({ name: ids[s]!, approach: result.value.challenger, claim: result.value.claim ?? "", cost: result.value.cost ?? "" });
         }
       }
-      const startVersion = this.champion.version;
+      const startPrefix = `round-start:${round}:`;
+      const savedStart = this.state.written.effects.find(item => item.startsWith(startPrefix));
+      const startVersion = savedStart !== undefined ? Number(savedStart.slice(startPrefix.length)) : this.champion.version;
+      if (savedStart === undefined) {
+        this.state.written.effects.push(`${startPrefix}${startVersion}`);
+        await this.run.save();
+      }
       let endEarly = false;
       for (const [ci, challenger] of challengers.entries()) {
+        if (this.state.written.effects.includes(`installed:${challenger.name}`)) continue;
         const key = `${challenger.name}-vote`;
         const hit = this.committed(this.voteIds(key)) ? undefined : this.limitHit(this.settings.judgeVotes + 1, this.former.length + challengers.length - ci);
         if (hit) {
@@ -1016,7 +2107,7 @@ export class Pipeline {
     const fitted = this.fit(() => buildPrompt({ kind: "merge", intent: this.intent, context: this.context, champion: this.champion.approach.text,
       notes: this.notesText({ notes: pending }), deviations: this.deviationsText(true) }), false);
     if (!fitted && !this.committed([id])) return `Merge skipped: the prompt was over --max-prompt-chars. ${pending.length} notes go to the final spec unmerged.`;
-    const result = await this.call({ id, kind: "merge", model: this.settings.model, prompt: fitted?.prompt ?? "", parse: text => parseResponse("merge", text) });
+    const result = await this.call({ id, kind: "merge", model: this.stageModel("merge"), thinking: this.stageThinking("merge") ?? this.stageThinking("rounds"), prompt: fitted?.prompt ?? "", parse: text => parseResponse("merge", text) });
     if (!result.ok) return `The merge call failed (${oneLine(result.error)}). Its ${pending.length} notes go to the next merge.`;
     const ids = pending.map(note => note.id);
     // Before and after, so the dashboard can show exactly what each round's merge changed.
@@ -1060,12 +2151,18 @@ export class Pipeline {
       notes: this.notesText({ dropNice }), deviations: this.deviationsText(true), decisions: this.decisions.join(""),
       yourCall: yourCall.length ? yourCall.map(item => `- ${item}`).join("\n") : "None",
     }), false);
-    if (!fitted && !this.committed([this.finishId("compress")])) throw new FatalError(`The compress prompt is longer than --max-prompt-chars (${this.settings.maxPromptChars}). Compress never drops notes to fit; raise the limit.`);
+    const compressId = this.finishId("compress");
+    if (!fitted && !this.committed([compressId])) throw new FatalError(`The compress prompt is longer than --max-prompt-chars (${this.settings.maxPromptChars}). Compress never drops notes to fit; raise the limit.`);
     const accepted = this.deviations.filter(item => item.approach === this.champion.source).map(item => item.id);
-    const inPrompt = this.notes.filter(note => note.active && !(fitted?.dropNice && note.priority === "nice"));
-    const inactiveNoteIds = this.notes.filter(note => !note.active).map(note => note.id);
+    const snapshotPrefix = `compress-in:${compressId}:`;
+    const savedSnapshot = this.state.written.effects.find(item => item.startsWith(snapshotPrefix));
+    const savedIds = savedSnapshot !== undefined ? new Set(savedSnapshot.slice(snapshotPrefix.length).split(",").filter(Boolean)) : undefined;
+    const inPrompt = savedIds
+      ? this.notes.filter(note => savedIds.has(note.id))
+      : this.notes.filter(note => note.active && !(fitted?.dropNice && note.priority === "nice"));
+    const inactiveNoteIds = this.notes.filter(note => !note.active && !(savedIds?.has(note.id))).map(note => note.id);
     const result = await this.call({
-      id: this.finishId("compress"), kind: "compress", model: this.settings.finishModel ?? this.settings.model, prompt: fitted?.prompt ?? "",
+      id: compressId, kind: "compress", model: this.stageModel("write"), thinking: this.stageThinking("write"), prompt: fitted?.prompt ?? "",
       parse: text => {
         const value = parseResponse("compress", text, { noteIds: inPrompt.map(note => note.id), inactiveNoteIds, yourCall: yourCall.length > 0 });
         const differs = /^## Where this differs from what you asked\s*\n([\s\S]*?)(?=^## )/m.exec(value.spec)?.[1] ?? "";
@@ -1074,14 +2171,17 @@ export class Pipeline {
         return value;
       },
     });
-    if (!result.ok) throw new FatalError(`The compress step failed: ${result.error}`, [this.finishId("compress")]);
+    if (!result.ok) throw new FatalError(`The compress step failed: ${result.error}`, [compressId]);
+    if (savedSnapshot === undefined) {
+      this.state.written.effects.push(`${snapshotPrefix}${inPrompt.map(note => note.id).join(",")}`);
+      await this.run.save();
+    }
     if (fitted?.dropNice) {
       for (const note of this.notes.filter(item => item.active && item.priority === "nice")) await this.rejectNote(note, "left out at compress: the prompt was over --max-prompt-chars, and nice notes go first.");
     }
     for (const dropped of result.value.dropped) await this.rejectNote(this.notes.find(note => note.id === dropped.id)!, `dropped at compress: ${dropped.reason}`);
     let spec = result.value.spec.trim();
     await this.writeSpec(1, spec);
-
     await this.stage("coverage-check", " (1 or 2 calls)");
     const refs = [
       ...inPrompt.map(note => ({ ref: note.id, text: note.line })),
@@ -1089,7 +2189,7 @@ export class Pipeline {
       ...this.champion.approach.steps.map((step, i) => ({ ref: `champion: Build order step ${i + 1}`, text: step })),
     ];
     const coverage = await this.call({
-      id: this.finishId("coverage"), kind: "coverage", model: this.settings.finishModel ?? this.settings.model,
+      id: this.finishId("coverage"), kind: "coverage", model: this.stageModel("write"), thinking: this.stageThinking("write"),
       prompt: buildPrompt({ kind: "coverage", context: this.context, champion: this.champion.approach.text, spec,
         notes: inPrompt.map(note => [note.line, ...note.disputes.map(item => `  ${item}`)].join("\n")).join("\n") || "None",
         dropped: result.value.dropped.map(item => `${item.id}: ${item.reason}`).join("\n") || "None", coverageRefs: refs }),
@@ -1107,7 +2207,7 @@ export class Pipeline {
     if (!lost.length) { this.coverage = `All ${coverage.value.items.length} notes and champion parts are in the spec or left out on purpose.`; return spec; }
     const keptIds = this.notes.filter(note => note.active && inPrompt.includes(note)).map(note => note.id);
     const patch = await this.call({
-      id: this.finishId("patch"), kind: "patch", model: this.settings.finishModel ?? this.settings.model, prompt: buildPrompt({ kind: "patch", spec, lost, context: this.context }),
+      id: this.finishId("patch"), kind: "patch", model: this.stageModel("write"), thinking: this.stageThinking("write"), prompt: buildPrompt({ kind: "patch", spec, lost, context: this.context }),
       parse: text => {
         const value = parseResponse("patch", text, { noteIds: keptIds, yourCall: /^## Your call[ \t]*$/m.test(spec) });
         const differs = /^## Where this differs from what you asked\s*\n([\s\S]*?)(?=^## )/m.exec(value.spec)?.[1] ?? "";
@@ -1134,7 +2234,7 @@ export class Pipeline {
     if (this.settings.noReview) { this.review = "The fresh review was off (--no-review)."; return; }
     await this.stage("fresh-review", " (1 call)");
     const result = await this.call({
-      id: this.finishId("review"), kind: "review", model: this.settings.reviewModel ?? this.settings.finishModel ?? this.settings.model,
+      id: this.finishId("review"), kind: "review", model: this.stageModel("review"), thinking: this.stageThinking("review"),
       prompt: buildPrompt({ kind: "review", intent: this.intent, spec, context: this.context }), parse: text => parseResponse("review", text),
     });
     if (!result.ok) { this.review = `The fresh review failed (${oneLine(result.error)}) and was skipped.`; return; }
@@ -1145,11 +2245,58 @@ export class Pipeline {
     this.review = `The fresh review found ${blockers.length} blockers and ${minor} minor findings (review.md).${blockers.length ? " The blockers are listed under Your call." : ""}`;
   }
 
+  private composeFinalReport(): string {
+    if (this.champion || !this.state.specPlan || this.state.specPlan.pass !== this.pass) {
+      return this.report();
+    }
+    const probes = this.state.calls.started.filter(id => id.startsWith("probe-")).length;
+    const minutes = Math.round(this.state.activeMs / 60_000);
+    const time = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
+    const lines = this.state.specPlan.report.trimEnd().split("\n").map(line => {
+      if (line.startsWith("Calls: ")) {
+        return `Calls: ${this.state.calls.started.length} (${probes} thinking probes). Thinking: ${Object.entries(this.state.thinking).map(([model, level]) => `${model} at ${level}`).join(", ")}.`;
+      }
+      if (line.startsWith("Run time: ")) {
+        return `Run time: ${time}, not counting the pause for your answers.`;
+      }
+      return line;
+    }).filter(line => !line.startsWith("Proposals: ") && !line.startsWith("Build: "));
+    const insertAt = lines.findIndex(line => line.startsWith("Where the spec differs"));
+    const additions = [
+      ...(this.proposeReport ? [`Proposals: ${this.proposeReport}`] : []),
+      ...(this.buildReport ? [`Build: ${this.buildReport}`] : []),
+    ];
+    if (insertAt >= 0) lines.splice(insertAt, 0, ...additions);
+    else lines.push(...additions);
+    return `${lines.join("\n")}\n`;
+  }
+
   private report(): string {
     const { state, settings } = this;
     const probes = state.calls.started.filter(id => id.startsWith("probe-")).length;
     const minutes = Math.round(state.activeMs / 60_000);
     const time = minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m` : `${minutes}m`;
+    if (settings.researchOnly) {
+      return [
+        `Research report: ${this.folder.file("research-report.md")}`,
+        "No spec was written and nothing was built (--research-only). To plan from this research, start a run with the report as a context file: --context followed by the path above.",
+        ...(this.researchResult ? [`Research: ${this.researchResult}`] : []),
+        ...(this.deepScanReport ? [`Deep scout: ${this.deepScanReport}`] : []),
+        ...(this.memoryReport ? [`Memory: ${this.memoryReport}`] : []),
+        `Calls: ${state.calls.started.length} (${probes} thinking probes). Thinking: ${Object.entries(state.thinking).map(([model, level]) => `${model} at ${level}`).join(", ")}.`,
+        `Run time: ${time}, not counting the pause for your answers.`,
+      ].join("\n") + "\n";
+    }
+    if (!this.champion) {
+      return [
+        `Spec: ${this.folder.file("spec.md")}`,
+        ...(this.deepScanReport ? [`Deep scout: ${this.deepScanReport}`] : []),
+        ...(this.memoryReport ? [`Memory: ${this.memoryReport}`] : []),
+        ...(this.proposeReport ? [`Proposals: ${this.proposeReport}`] : []),
+        `Calls: ${state.calls.started.length} (${probes} thinking probes). Thinking: ${Object.entries(state.thinking).map(([model, level]) => `${model} at ${level}`).join(", ")}.`,
+        `Run time: ${time}, not counting the pause for your answers.`,
+      ].join("\n") + "\n";
+    }
     const check = this.checks.get(this.champion.version);
     const angle = check === "passed" ? "The final champion passed its angle check."
       : check === "no critics" ? "The final champion was not angle-checked: every critic call failed."
@@ -1167,17 +2314,25 @@ export class Pipeline {
     return [
       `Spec: ${this.folder.file("spec.md")}${this.pass > 1 ? ` (finishing pass ${this.pass}; earlier specs are in passes/)` : ""}`,
       ...(this.scannedFiles.length ? [`Context scan: added ${this.scannedFiles.length} ${this.scannedFiles.length === 1 ? "file" : "files"} (${this.scannedFiles.join(", ")}).`] : []),
+      ...(this.deepScanReport ? [`Deep scout: ${this.deepScanReport}`] : []),
+      ...(this.memoryReport ? [`Memory: ${this.memoryReport}`] : []),
       ...(this.unmutateFiles ? [`Un-mutate: reviewed idea.md before any step read it${this.unmutateEdited ? " (edited)" : " (no changes needed)"}.`] : []),
+      ...(this.proposeReport ? [`Proposals: ${this.proposeReport}`] : []),
       ...(this.state.followUps?.length ? [`Follow-ups: ${this.state.followUps.length}, each logged in decisions.md and as a must note.`] : []),
       `Calls: ${state.calls.started.length} (${probes} thinking probes). Thinking: ${Object.entries(state.thinking).map(([model, level]) => `${model} at ${level}`).join(", ")}.`,
       `Run time: ${time}, not counting the pause for your answers.`,
       `Champion changes: ${this.former.length}. Final champion: v${this.champion.version} (${this.champion.source}).`,
       ...(this.loopbackResult !== undefined ? [`Loopback: ${this.loopbackResult}`] : settings.loopbackTop === 0 ? ["Loopback: off (--loopback-top 0)."] : []),
+      ...(this.webResearchResult !== undefined ? [`Web research: ${this.webResearchResult}`]
+        : settings.webResearchMin === 0 ? ["Web research: off (--web-research-min 0)."]
+        : settings.webResearchCalls === 0 ? ["Web research: off (--web-research-calls 0)."]
+        : []),
       angle,
       rounds,
       ...(this.former.length >= 2 ? [`Drift check: ${this.driftWinners.length ? `${this.driftWinners.length} former champions won; both versions are under Your call.` : "no former champion beat the final one."}`] : []),
       `Coverage: ${this.coverage}`,
       `Review: ${this.review}`,
+      ...(this.buildReport ? [`Build: ${this.buildReport}`] : []),
       "Where the spec differs from your idea:",
       ...(accepted.length ? accepted.map(item => item.line) : ["- Nothing. The spec follows your idea as written."]),
     ].join("\n") + "\n";

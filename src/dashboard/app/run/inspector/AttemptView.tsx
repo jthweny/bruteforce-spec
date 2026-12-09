@@ -31,9 +31,10 @@ export const AttemptView: FC<AttemptViewProps> = ({ call, attempt, previous }) =
   if (canDiff) sections.push("diff");
   if (canChange) sections.push("changes");
   const facts = [
-    `Retry pass ${attempt.round} of 3`, attempt.formatRetry && "format retry", `started ${formatDate(attempt.startedAt)}`,
-    attempt.finishedAt && `took ${formatDuration(attemptDuration(attempt.startedAt, attempt.finishedAt, 0))}`,
+    `Retry pass ${attempt.round} of 3`, attempt.formatRetry && "format retry", attempt.backend && `${attempt.backend} model ${attempt.model ?? "default"}`, `started ${formatDate(attempt.startedAt)}`,
     attempt.exitCode !== undefined && `exit code ${attempt.exitCode}`, attempt.timedOut && "timed out", attempt.thinking,
+    attempt.webRequests !== undefined && `${attempt.webRequests} web ${attempt.webRequests === 1 ? "request" : "requests"}`,
+    attempt.thinkingTokens !== undefined && `about ${attempt.thinkingTokens.toLocaleString("en-US")} thinking tokens`,
     attempt.outputLimit && "hit the output limit; the retry thinks one level lower",
   ].filter(Boolean).join(" · ");
   return <div className="space-y-2">

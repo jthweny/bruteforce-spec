@@ -1,12 +1,12 @@
-description = "Turn an idea into a build spec with bruteforce-spec (a long background run)"
+description = "Turn an idea into a build spec with bruteforce-loop (a long background run)"
 prompt = """
-A bruteforce-spec run has been started for this idea: {{args}}
+A bruteforce-loop run has been started for this idea: {{args}}
 
 Its output:
-!{bruteforce-spec new {{args}} --detach --json}
+!{bruteforce-loop new {{args}} --detach --json}
 
 1. Tell me the run folder from the "detached" line above, or the error if it failed. The run continues in the background for a long time.
-2. Check `bruteforce-spec status '<run folder>' --json` about once a minute. When `status` is `awaiting-answers`, show me `<run folder>/intent.md` word for word and wait for my reply.
-3. Continue with `bruteforce-spec run '<run folder>' --answers '<my reply, word for word>' --detach --json`.
+2. Check `bruteforce-loop status '<run folder>' --json` about once a minute. When `status` is `awaiting-answers`, show me `<run folder>/intent.md` word for word and wait for my reply. If the status has `"brainstorm": true`, also ask whether I want to start planning or keep talking it through.
+3. Continue with `bruteforce-loop run '<run folder>' --answers '<my reply, word for word>' --detach --json`. If I want to keep talking, add `--chat-more`: the run comes back with its next batch of questions.
 4. When `status` is `completed`, show me `<run folder>/report.md` and the top sections of `<run folder>/spec.md`. On `failed`, show the error.
 """

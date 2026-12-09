@@ -11,6 +11,7 @@ const GLYPHS: Record<MarkState, Glyph> = {
   "awaiting-answers": "wait",
   "failed": "failed",
   "stopped": "halted",
+  "paused": "wait",
   "stopping": "halted",
   "interrupted": "halted",
   "done": "check",

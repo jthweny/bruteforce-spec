@@ -8,7 +8,7 @@ import { useRunActions, useStopping, type RunAction } from "../hooks/useRunActio
 import { cn } from "../lib/cn.ts";
 import { formatClock, formatDate, formatLimit } from "../lib/format.ts";
 import { useFlash } from "../lib/motion.ts";
-import { HOME_HREF, RUN_TAB_LABELS, RUN_TABS, runHref, type RunTab } from "../lib/route.ts";
+import { HOME_HREF, RUN_TABS, runHref, runTabLabel, type RunTab } from "../lib/route.ts";
 import type { RunDetailView } from "../lib/schema.ts";
 import { Button } from "../ui/Button.tsx";
 import { StatusMark } from "../ui/StatusMark.tsx";
@@ -17,6 +17,7 @@ import { StageRail, StageShareStrip } from "./StageRail.tsx";
 import { StopButton } from "./steer/StopButton.tsx";
 import { SteerPopover } from "./steer/SteerPopover.tsx";
 
+import { QuotaNotice } from "./steer/ResumeOptions.tsx";
 type RunBarProps = {
   tab: RunTab;
   /** The call open in the drawer; tab links keep it. */
@@ -43,10 +44,10 @@ const isNewChampion = (previous: number, next: number): boolean => {
  * It owns the Steer form state and the queued follow-up.
  */
 export const RunBar: FC<RunBarProps> = ({ tab, call }) => {
-  const { runId, detail } = useRunData();
+  const { runId, detail, research } = useRunData();
   const { summary } = detail;
   const actions = useRunActions(runId, summary.status);
-  const form = useResumeForm(runId);
+  const form = useResumeForm(runId, detail.resume);
   const { stopping, requestedAt } = useStopping();
   const [queued, setQueued] = useState<ResumeRequest | undefined>(undefined);
   const [source, setSource] = useState<ResumeSource>("continue");
@@ -81,8 +82,8 @@ export const RunBar: FC<RunBarProps> = ({ tab, call }) => {
 
   const continueRun = useCallback(() => {
     setSource("continue");
-    resumeRun({});
-  }, [resumeRun]);
+    resumeRun(form.request);
+  }, [form.request, resumeRun]);
   const steerResume: RunAction<[request: ResumeRequest]> = {
     ...resume,
     run: (request: ResumeRequest) => {
@@ -92,9 +93,16 @@ export const RunBar: FC<RunBarProps> = ({ tab, call }) => {
   };
 
   const runningCalls = detail.calls.filter(item => item.status === "running").length;
+  const hasFailedBuildCalls = detail.calls.some(item => item.status === "failed" && item.id.startsWith("build-"));
+  const unfinishedBuild = Boolean(
+    detail.state.settings.build
+    && !detail.state.written?.effects.includes("build-applied")
+    && !detail.state.buildSummary?.rolledBack
+    && (summary.stage === "build" || summary.stage === "verify" || hasFailedBuildCalls),
+  );
+  const canContinue = summary.status === "stopped" || summary.status === "paused" || summary.status === "failed" || (summary.status === "completed" && unfinishedBuild);
   const title = `${summary.id} · started ${formatDate(summary.createdAt)} · ${summary.backend} · ${summary.model ?? "default model"}`;
   const failedAction = actions.stop.state.status === "error" ? actions.stop.state : resume.state.status === "error" && source !== "steer" ? resume.state : undefined;
-
   return (
     <>
       <header className="sticky top-0 z-20 -mx-4 border-b border-line-solid bg-surface px-4 lg:h-16">
@@ -106,25 +114,26 @@ export const RunBar: FC<RunBarProps> = ({ tab, call }) => {
             {summary.shortName}
           </h1>
           <StatusMark state={stopping ? "stopping" : summary.status} withWord className="shrink-0" />
-          <TabLinks runId={runId} active={tab} call={call} />
+          <TabLinks runId={runId} active={tab} call={call} research={research} />
           <div className="ml-auto flex shrink-0 items-center gap-2">
             {summary.status === "running" ? (
               <StopButton stop={actions.stop} stopping={stopping} requestedAt={requestedAt} runningCalls={runningCalls} form={form} onQueue={queue} />
             ) : null}
-            {summary.status === "stopped" || summary.status === "failed" ? (
+            {canContinue ? (
               <>
                 <Button intent="primary" onClick={continueRun} disabled={resume.pending}>
-                  Continue
+                  {summary.status === "paused" ? "Save and continue" : summary.status === "completed" && unfinishedBuild ? "Retry build" : "Continue"}
                 </Button>
                 <SteerPopover variant="continue" form={form} resume={steerResume} />
               </>
             ) : null}
-            {summary.status === "completed" ? <SteerPopover variant="keep-going" form={form} resume={steerResume} /> : null}
+            {summary.status === "completed" && !unfinishedBuild ? <SteerPopover variant="keep-going" form={form} resume={steerResume} /> : null}
           </div>
         </div>
         <FactsRow tab={tab} detail={detail} championFlash={championFlash} />
         <StageShareStrip />
       </header>
+      <QuotaNotice />
       {queued !== undefined && summary.status === "running" ? (
         <p role="status" className={barLine({ class: "bg-sunken text-ink" })}>
           Follow-up queued · sends when the run stops ·
@@ -146,10 +155,12 @@ type TabLinksProps = {
   runId: string;
   active: RunTab;
   call: string | undefined;
+  /** A research-only run: its second tab reads Report instead of Spec. */
+  research: boolean;
 };
 
-/** Flow · Spec · Champion · Intent · Logs · Files as links, each keeping the open call; keys 1–6. */
-const TabLinks: FC<TabLinksProps> = ({ runId, active, call }) => {
+/** Flow · Spec (Report on a research-only run) · Champion · Intent · Logs · Files as links, each keeping the open call; keys 1–6. */
+const TabLinks: FC<TabLinksProps> = ({ runId, active, call, research }) => {
   return (
     <nav aria-label="Run sections" className="min-w-0 max-w-full self-stretch overflow-x-auto lg:shrink-0">
       <ul className="flex h-full">
@@ -160,13 +171,13 @@ const TabLinks: FC<TabLinksProps> = ({ runId, active, call }) => {
               href={runHref(runId, tab, { call })}
               aria-current={tab === active ? "page" : undefined}
               aria-keyshortcuts={String(index + 1)}
-              title={`${RUN_TAB_LABELS[tab]} (${index + 1})`}
+              title={`${runTabLabel(tab, research)} (${index + 1})`}
               className={cn(
                 "flex min-h-9 items-center border-b-2 px-2 text-base font-medium",
                 tab === active ? "border-accent text-ink" : "border-transparent text-ink-2 hover:text-ink",
               )}
             >
-              {RUN_TAB_LABELS[tab]}
+              {runTabLabel(tab, research)}
             </a>
           </li>
         ))}

@@ -49,22 +49,25 @@ export type RunAction<Args extends unknown[]> = {
 
 export type RunActions = {
   stop: RunAction<[]>;
-  answer: RunAction<[answers: string]>;
+  /** `chatMore`: a brainstorm run asks its next batch instead of starting to plan. */
+  answer: RunAction<[answers: string, chatMore?: boolean]>;
   resume: RunAction<[request: ResumeRequest]>;
 };
 
 /**
  * Stop, answer and resume for one run; each keeps its own outcome for the control that ran it.
  * Every one passes the shared re-entry guard: ignored while pending, and after a success until the run's status changes.
+ * `answerKey` also releases the answer guard when it changes: a brainstorm's next round can arrive before the page
+ * ever sees the run leave awaiting-answers.
  */
-export const useRunActions = (id: string, status: RunStatusName): RunActions => {
+export const useRunActions = (id: string, status: RunStatusName, answerKey?: string): RunActions => {
   const stopRun = useCallback(async () => {
     const result = await postJson(runPath(id, "stop"), {}, actionResponseSchema);
     writeStopAt(id, new Date().toISOString());
     return result.message;
   }, [id]);
-  const answerRun = useCallback(async (answers: string) => {
-    const result = await postJson(runPath(id, "answer"), { answers }, actionResponseSchema);
+  const answerRun = useCallback(async (answers: string, chatMore?: boolean) => {
+    const result = await postJson(runPath(id, "answer"), { answers, ...(chatMore ? { chatMore: true } : {}) }, actionResponseSchema);
     return result.message;
   }, [id]);
   const resumeRun = useCallback(async (limits: ResumeRequest) => {
@@ -74,7 +77,7 @@ export const useRunActions = (id: string, status: RunStatusName): RunActions => 
 
   return {
     stop: useAction(stopRun, { status }),
-    answer: useAction(answerRun, { status }),
+    answer: useAction(answerRun, { status: answerKey === undefined ? status : `${status}:${answerKey}` }),
     resume: useAction(resumeRun, { status }),
   };
 };

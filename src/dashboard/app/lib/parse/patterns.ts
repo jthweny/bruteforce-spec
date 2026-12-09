@@ -17,9 +17,10 @@ export const NOTE_ID = /^N-\d{3,}$/;
 
 /**
  * A call id inside ledger text: seeds, judges, votes, round requests and merges, critics, loopbacks, sorts and drift
- * votes. Ids without a number (intent, compress) are left out: as plain words they would match ordinary prose.
+ * votes, and a research-only run's briefs, layered research agents and judges. Ids without a number (intent,
+ * compress) are left out: as plain words they would match ordinary prose.
  */
-export const CALL_ID_RE = /\b(?:seed-\d{2,}|judge-\d+|tie-\d+-j\d+|r\d{2,}-(?:s\d+(?:-vote-j\d+)?|merge)|angle-v\d+-critic-\d+(?:-vote-j\d+)?|loopback-seed-\d{2,}(?:-vote-j\d+)?|sort-v\d+|drift(?:-p\d+)?-v\d+-j\d+)\b/g;
+export const CALL_ID_RE = /\b(?:seed-\d{2,}|judge-\d+|tie-\d+-j\d+|r\d{2,}-(?:s\d+(?:-vote-j\d+)?|merge)|angle-v\d+-critic-\d+(?:-vote-j\d+)?|loopback-seed-\d{2,}(?:-vote-j\d+)?|research-\d{2,}|research-l\d+-\d{2,}|rseed-\d{2,}|rjudge-\d+|sort-v\d+|drift(?:-p\d+)?-v\d+-j\d+)\b/g;
 
 // ── ledger lines ────────────────────────────────────────────────────────────
 
@@ -158,8 +159,10 @@ export const CRITIC_ID = /^angle-v(\d+)-critic-(\d+)$/;
 export const ANGLE_CALL_ID = /^angle-v(\d+)-critic-(\d+)(?:-vote-j(\d+))?$/;
 export const SORT_ID = /^sort-v(\d+)$/;
 export const PROBE_ID = /^probe-(.+)-([a-z]+)$/;
-/** The `-p2` pass suffix of a finishing call (`compress-p2`, `drift-p2-v1-j1`). */
-export const PASS_SUFFIX = /^(?:drift|compress|coverage|patch|review)-p(\d+)(?:-|$)/;
+/** `research-l2-01`: agent 1 of web-research layer 2 in a research-only run. */
+export const RESEARCH_LAYER_ID = /^research-l(\d+)-(\d+)$/;
+/** The `-p2` pass suffix of a finishing call (`compress-p2`, `drift-p2-v1-j1`, `research-report-p2`). */
+export const PASS_SUFFIX = /^(?:drift|compress|coverage|patch|review|research-report)-p(\d+)(?:-|$)/;
 
 export const pad2 = (n: number): string => String(n).padStart(2, "0");
 export const requestId = (round: number, request: number): string => `r${pad2(round)}-s${request}`;
