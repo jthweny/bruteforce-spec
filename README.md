@@ -2,8 +2,6 @@
 
 `bruteforce-loop` turns a rough idea into a spec you can build from — and optionally scouts your codebase, enforces owner preference memory, reviews 15-item evolution plans, and implements + verifies slices in parallel git worktrees.
 
-With `--no-hedge` (MCP: `no_hedge`), the first step un-mutates the idea: one fixed-model call reviews `idea.md` using a sandboxed `edit` tool before any other step reads it (context files are never mutated). Where `idea.md` contains caution or hedging that would steer later stages toward overly safe answers, it makes small targeted edits in place (leaving it untouched if nothing needs changing). The original is kept beside it as `idea.original.md`. It is off by default on the CLI and MCP server and on by default in the dashboard's start form, where it is called Un-mutate; leave it off for work that is mostly look and feel, like frontend design. The stage is shown on the dashboard only and hidden from both the CLI and MCP outputs.
-
 All the logic lives in one CLI. Model calls go through a backend: omp, Claude Code, Codex, or any OpenAI-compatible endpoint. Coding agents reach the CLI through an MCP server, an Agent Skill, or a `/spec` command; each is a thin wrapper that runs `bruteforce-spec`.
 
 ## Setup
@@ -23,7 +21,7 @@ Type `bruteforce-spec` (or `bruteforce-spec new` without an idea) at a terminal 
 The same steps as commands:
 
 ```sh
-bruteforce-spec new idea.md --model <model>        # makes the run folder, runs the intent step and pauses (add --auto-scan to scan the repo for context, --no-hedge to un-mutate first)
+bruteforce-spec new idea.md --model <model>        # makes the run folder, runs the intent step and pauses (add --auto-scan to scan the repo for context)
 bruteforce-spec run <run-folder> --answers "Only the one site for now. It must work offline."
 bruteforce-spec new idea.md --brainstorm           # the pause becomes a brainstorm: playback, approaches and sharper questions in batches
 bruteforce-spec run <run-folder> --answers "..." --chat-more   # keep talking: the next batch comes back instead of planning
@@ -134,8 +132,6 @@ After the first judge and loopback, half as many parallel research agents as the
 
 `--backend` picks who runs the model calls. Without it, bruteforce-spec uses the first of `omp`, `claude`, `codex` found on your PATH, then `openai` if `BRUTEFORCE_SPEC_OPENAI_BASE_URL` or `OPENAI_API_KEY` is set. The backend is saved in the run, so a resume uses the same one.
 
-The un-mutate step (`--no-hedge`) is the exception: it always runs on `uberllm/abliteration-ai/abliteration-abliterated-model-large-v2`, whatever the backend and `--model` say, and that model is probed like any other at the start. It has to be reachable through the backend you pick.
-
 The model is saved in the run too. Without `--model`, `bruteforce-spec new` reads the backend's current default (omp's `modelRoles.default`, Claude Code's `ANTHROPIC_MODEL` or `model` in `~/.claude/settings.json`, Codex's top-level `model` in `~/.codex/config.toml`), prints it, and uses it for every call to the end. Changing your default model in that agent while a run is going does not switch the run. `bruteforce-spec status` shows the run's model. A run made before models were saved can be given one once, on resume: `bruteforce-spec run <run-folder> --model <model>`.
 
 | Backend | One call runs | "Max thinking" means | Isolation |
@@ -147,7 +143,7 @@ The model is saved in the run too. Without `--model`, `bruteforce-spec new` read
 
 Every backend streams: while a call runs, its thinking goes to `calls/<id>.<n>.thinking.md` and its answer so far to `calls/<id>.<n>.out.md`, which the final answer replaces when the call ends. omp and Claude Code stream token by token; Codex streams one reasoning summary or message at a time; an OpenAI-compatible server streams whatever it sends as `reasoning_content`/`reasoning` and `content`. Models that hide their thinking leave no thinking file.
 
-Every call gets the prompt on stdin and runs from an empty temporary folder, so no project files are read. The single exception is `Un-mutate`, which runs in a temporary staging folder containing only `idea.md`, with only sandboxed `read` and `edit` tools enabled (`omp`: extension `read,edit`; `claude`: `Read,Edit`; `codex`: `workspace-write` with shell disabled; `openai`: function-calling `read`/`edit` loop) — and `Context scan` (`--auto-scan`), which runs read-only against the repository folder. Each chosen model is tested once with a tiny call at `max`, then `xhigh`, then `high`; the first level that works is printed, saved in `state.json`, and used for every later call.
+Every call gets the prompt on stdin and runs from an empty temporary folder, so no project files are read. The single exception is `Context scan` (`--auto-scan`), which runs read-only against the repository folder. Each chosen model is tested once with a tiny call at `max`, then `xhigh`, then `high`; the first level that works is printed, saved in `state.json`, and used for every later call.
 
 The "existing tools" round seeds and the outside-view critic may search the web: omp gets only `web_search` and a network-only `web_fetch` (omp's own `read` is never enabled on web or planning calls); Claude Code gets `WebSearch` and `WebFetch`; Codex gets `web_search="live"`. The `openai` backend has no web search tool, so those calls run without search. `--no-search` turns search off everywhere.
 The `openai` backend reads `BRUTEFORCE_SPEC_OPENAI_BASE_URL` (or `OPENAI_BASE_URL`, default `https://api.openai.com/v1`), `BRUTEFORCE_SPEC_OPENAI_API_KEY` (or `OPENAI_API_KEY`, optional for local servers) and `BRUTEFORCE_SPEC_OPENAI_MODEL` (or `--model`). That covers OpenRouter (`https://openrouter.ai/api/v1`), vLLM, Ollama (`http://localhost:11434/v1`) and similar servers.
@@ -162,7 +158,7 @@ The MCP server (`bruteforce-spec mcp`, stdio) has eight tools. None of them wait
 
 | Tool | Does |
 | --- | --- |
-| `spec_start(idea, model?, backend?, no_ask?, brainstorm?, no_hedge?, time_limit_minutes?, context?, requests_per_round?, parallel?)` | Starts a run and returns its folder at once. The tool description tells the agent to set `no_hedge` for nearly every idea and leave it off for look-and-feel work such as frontend design, and to set `brainstorm` when you want to talk the idea through first |
+| `spec_start(idea, model?, backend?, no_ask?, brainstorm?, time_limit_minutes?, context?, requests_per_round?, parallel?)` | Starts a run and returns its folder at once. The tool description tells the agent to set `brainstorm` when you want to talk the idea through first |
 | `spec_status(run)` | Stage, round, calls and last decision. At a pause, returns the spec and its review items, or the intent questions for a plain run; `brainstorm: true` marks a brainstorm pause |
 | `spec_answer(run, answers, chat_more?)` | Saves your answers word for word and continues the run; for a brainstorm, `chat_more` brings the next batch instead of planning |
 | `spec_result(run)` | The report and `spec.md`, once the run is complete |
@@ -229,7 +225,6 @@ Each run gets `./specs/<date>-<short-name>/` (`--out` changes the parent). Only 
 | `passes/pass-N/` | The spec, review and report of each earlier finishing pass, when a follow-up reopened a finished run |
 | `calls/` | The exact prompt, raw answer, streamed thinking (`.thinking.md`) and backend command of every attempt |
 | `context/` | Copies of `--context` files, shaped like the idea; each raw copy stays as `<file>.original` |
-| `idea.original.md` | The idea exactly as you gave it |
 | `state.json` | Progress, settings and counters, saved after every call |
 
 A note is active until an entry in `rejected.md` names it (`[note N-012] ...`). The spec cites every note it uses by id.
